@@ -22,3 +22,10 @@ class Inkling2DSparkSpeculatorConfig(DSparkSpeculatorConfig):
                 spec.kv_cache_dtype = "auto"
             elif spec.kv_cache_dtype not in ("auto", "bfloat16"):
                 raise ValueError("Inkling2 DSpark on SM12 requires BF16 draft KV")
+        elif current_platform.is_device_capability(80):
+            # The target's int8_per_token_head layout is Inkling2-attention
+            # only; the draft's FlashAttention-backed cache stays BF16.
+            if spec.kv_cache_dtype is None:
+                spec.kv_cache_dtype = "auto"
+            elif spec.kv_cache_dtype not in ("auto", "bfloat16"):
+                raise ValueError("Inkling2 DSpark on SM80 requires BF16 draft KV")

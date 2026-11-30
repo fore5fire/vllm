@@ -3,7 +3,7 @@
 """Inkling2 attention: relative-bias GQA with short-conv K/V, L2-clipped
 q/k/r, gated output and per-token attention sinks."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import cast
 
@@ -46,7 +46,13 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     SlidingWindowManager,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
+from vllm.v1.kv_cache_layout import KVCacheLayout
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheLayerConfig,
+    KVQuantMode,
+    get_kv_quant_mode,
+)
 
 from ..configs import Inkling2ModelConfig
 from .lora import add_linear_lora
@@ -107,10 +113,52 @@ class Inkling2AttentionMetadataBuilder(FlashAttentionMetadataBuilder):
         return md
 
 
+# int8_per_token_head: each (slot, KV head) row is
+# `[K int8 (D) | K scale fp32 | V int8 (D) | V scale fp32]`, the layout of
+# `TritonAttentionBackend.customize_spec`.
+_INT8_SCALE_BYTES = 4
+
+
+def _int8_row_bytes(head_dim: int) -> int:
+    # D int8 values + fp32 scale, padded to 16 B so every K/V row starts
+    # 16-B aligned and the Triton loads vectorize to 128 bits.
+    return (head_dim + _INT8_SCALE_BYTES + 15) // 16 * 16
+
+
 class Inkling2AttentionBackend(FlashAttentionBackend):
     @staticmethod
     def get_builder_cls() -> type[FlashAttentionMetadataBuilder]:
         return Inkling2AttentionMetadataBuilder
+
+    @classmethod
+    def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+        if (
+            spec.state_content_bytes is not None
+            or spec.kv_quant_mode != KVQuantMode.INT8_PER_TOKEN_HEAD
+        ):
+            return spec
+        return replace(
+            spec,
+            state_content_bytes=_int8_row_bytes(spec.head_size)
+            + _int8_row_bytes(spec.head_size_v),
+        )
+
+
+class Inkling2Int8KVAttentionBackend(Inkling2AttentionBackend):
+    """int8_per_token_head pages (264 B per slot and head) do not divide the
+    BF16 conv-state and draft pages sharing the pool, so a layer-outermost
+    layout pads them back to the BF16 size; block-outermost layouts pack
+    mixed page sizes unpadded."""
+
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return (KVCacheLayout.BLNHC, KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
+
+
+def _attn_backend(vllm_config: VllmConfig) -> type[AttentionBackend]:
+    if vllm_config.cache_config.cache_dtype == "int8_per_token_head":
+        return Inkling2Int8KVAttentionBackend
+    return Inkling2AttentionBackend
 
 
 def _kv_cache_layer_config(
@@ -119,13 +167,20 @@ def _kv_cache_layer_config(
     head_dim: int,
     sliding_window: int | None,
 ) -> KVCacheLayerConfig:
-    spec = AttentionSpec(
-        block_size=vllm_config.cache_config.block_size,
-        num_kv_heads=num_kv_heads,
-        head_size=head_dim,
-        dtype=kv_cache_dtype_str_to_dtype(
-            vllm_config.cache_config.cache_dtype, vllm_config.model_config
-        ),
+    cache_dtype = vllm_config.cache_config.cache_dtype
+    quant_mode = get_kv_quant_mode(cache_dtype)
+    spec = Inkling2AttentionBackend.customize_spec(
+        AttentionSpec(
+            block_size=vllm_config.cache_config.block_size,
+            num_kv_heads=num_kv_heads,
+            head_size=head_dim,
+            dtype=kv_cache_dtype_str_to_dtype(cache_dtype, vllm_config.model_config),
+            kv_quant_mode=(
+                quant_mode
+                if quant_mode == KVQuantMode.INT8_PER_TOKEN_HEAD
+                else KVQuantMode.NONE
+            ),
+        )
     )
     if sliding_window is not None:
         return SlidingWindowManager.layer_config(spec, sliding_window=sliding_window)
@@ -152,13 +207,14 @@ class Inkling2AttentionPassCache(nn.Module, AttentionLayerBase):
         self.head_dim = head_dim
         self.sliding_window = sliding_window
         self.kv_cache = torch.tensor([])
+        self.attn_backend = _attn_backend(get_current_vllm_config())
         forward_context = get_current_vllm_config().compilation_config
         if prefix in forward_context.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
         forward_context.static_forward_context[prefix] = self
 
     def get_attn_backend(self) -> type[AttentionBackend]:
-        return Inkling2AttentionBackend
+        return self.attn_backend
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         return _kv_cache_layer_config(
@@ -296,9 +352,14 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         supported: tuple[str, ...] = ("auto", "bfloat16")
         if current_platform.is_device_capability_family(120):
             supported += ("float16", "fp8", "fp8_e4m3")
+        if current_platform.is_device_capability(80):
+            # Read by the Triton kernels of `attention_sm90` only.
+            supported += ("int8_per_token_head",)
         if cache_dtype not in supported:
             raise ValueError(f"Inkling2 KV cache dtype must be one of {supported}")
         self.fp8_kv = cache_dtype in ("fp8", "fp8_e4m3")
+        self.int8_kv = cache_dtype == "int8_per_token_head"
+        self.attn_backend = _attn_backend(vllm_config)
         if cache_dtype == "float16" and vllm_config.speculative_config is not None:
             raise ValueError("Inkling2 FP16 KV requires speculative decoding disabled")
         self.kv_cache = torch.tensor([])
@@ -313,7 +374,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         self.rel_proj_shifted = shift_rel_proj(self.rel_logits_proj, self.is_local)
 
     def get_attn_backend(self) -> type[AttentionBackend]:
-        return Inkling2AttentionBackend
+        return self.attn_backend
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         return _kv_cache_layer_config(
@@ -360,6 +421,17 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
     def _split_kv_cache(
         self, kv_cache: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.int8_kv:
+            # The fp32 scale of a row sits right after its D int8 values,
+            # where the kernels read it.
+            kv = kv_cache.transpose(1, 2)
+            row = _int8_row_bytes(self.head_dim)
+            key_cache = kv.narrow(-1, 0, self.head_dim)
+            value_cache = kv.narrow(-1, row, self.head_dim)
+            return (
+                canonicalize_singleton_dim_strides(key_cache),
+                canonicalize_singleton_dim_strides(value_cache),
+            )
         if self.fp8_kv:
             # Every loop pass owns byte storage containing unit-scale E4M3 KV.
             kv_cache = kv_cache.view(torch.float8_e4m3fn)

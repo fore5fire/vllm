@@ -58,6 +58,14 @@ def _load_fp8_kv(ptr, offsets, mask, dtype: tl.constexpr, D: tl.constexpr):
 
 
 @triton.jit
+def _int8_kv_scale(ptr, offsets, mask, D: tl.constexpr):
+    # int8_per_token_head: the row's fp32 scale follows its D int8 values.
+    return tl.load(
+        (ptr + offsets + D).to(tl.pointer_type(tl.float32)), mask=mask, other=0.0
+    )
+
+
+@triton.jit
 def _sm80_kv_loop(
     q,
     K,
@@ -89,6 +97,8 @@ def _sm80_kv_loop(
     NEED_MASK: tl.constexpr,
 ):
     LOG2E: tl.constexpr = 1.4426950408889634
+    KV_INT8: tl.constexpr = K.dtype.element_ty == tl.int8
+    D: tl.constexpr = offs_d.shape[0]
     for i in range(i_start, i_end):
         n = n_lo + split + i * num_splits
         keys = n * BLOCK_N + offs_n
@@ -114,12 +124,18 @@ def _sm80_kv_loop(
             k = tl.load(
                 K + kv_ptrs[:, None] + offs_d[None, :],
                 mask=key_valid[:, None],
-                other=0.0,
-            ).to(q.dtype)
+                other=0,
+            )
         else:
-            k = tl.load(K + kv_ptrs[:, None] + offs_d[None, :]).to(q.dtype)
-
-        s = tl.dot(q, tl.trans(k)) * qk_scale
+            k = tl.load(K + kv_ptrs[:, None] + offs_d[None, :])
+        if KV_INT8:
+            # |k| <= 127 is exact in bf16; the per-key scale goes on S.
+            k_scale = _int8_kv_scale(K, kv_ptrs, key_valid, D)
+            k = k.to(tl.float32).to(q.dtype)
+            s = tl.dot(q, tl.trans(k)) * (qk_scale * k_scale)[None, :]
+        else:
+            k = k.to(q.dtype)
+            s = tl.dot(q, tl.trans(k)) * qk_scale
         if NEED_MASK:
             dist = pos[:, None] - keys[None, :]
             visible = (dist >= 0) & key_valid[None, :]
@@ -139,11 +155,22 @@ def _sm80_kv_loop(
             v = tl.load(
                 V + kv_ptrs[:, None] + offs_d[None, :],
                 mask=key_valid[:, None],
-                other=0.0,
-            ).to(q.dtype)
+                other=0,
+            )
         else:
-            v = tl.load(V + kv_ptrs[:, None] + offs_d[None, :]).to(q.dtype)
-        acc = tl.dot(p.to(v.dtype), v, acc * alpha[:, None])
+            v = tl.load(V + kv_ptrs[:, None] + offs_d[None, :])
+        if KV_INT8:
+            # The per-key V scale goes on P (masked keys keep P = 0 even over
+            # an unwritten scale).
+            v_scale = _int8_kv_scale(V, kv_ptrs, key_valid, D)
+            pv = p * v_scale[None, :]
+            if NEED_MASK:
+                pv = tl.where(p > 0.0, pv, 0.0)
+            v = v.to(tl.float32).to(q.dtype)
+            acc = tl.dot(pv.to(q.dtype), v, acc * alpha[:, None])
+        else:
+            v = v.to(q.dtype)
+            acc = tl.dot(p.to(v.dtype), v, acc * alpha[:, None])
         m_i = m_new
     return m_i, l_i, acc
 
@@ -486,8 +513,10 @@ def rel_attention(
     is_sm80 = (
         current_platform.is_device_capability(80, device_id=key_cache.device.index or 0)
         and not draft
-        and key_cache.dtype in (torch.bfloat16, torch.float16)
+        and key_cache.dtype in (torch.bfloat16, torch.float16, torch.int8)
     )
+    # int8_per_token_head is read only by the SM80 loop.
+    assert key_cache.dtype != torch.int8 or is_sm80
     if is_sm80:
         block_m, block_n, num_warps, num_stages = sm80_launch_config(
             max_query_len, group, window, num_splits

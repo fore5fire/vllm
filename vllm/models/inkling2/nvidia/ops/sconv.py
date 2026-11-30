@@ -815,13 +815,24 @@ def _kv_conv_tile(
         cache = key_cache_ptr
     kv_slot = tl.load(kv_slot_ptr + toff, mask=t_mask, other=-1)
     safe = tl.maximum(kv_slot, 0)
-    dst = (
+    row = (
         cache
-        + (safe // kv_block_size)[:, None] * stride_kv_blk
-        + (safe % kv_block_size)[:, None] * stride_kv_n
+        + (safe // kv_block_size) * stride_kv_blk
+        + (safe % kv_block_size) * stride_kv_n
         + head * stride_kv_h
-        + d_idx[None, :]
     )
+    dst = row[:, None] + d_idx[None, :]
+    if cache.dtype.element_ty == tl.int8:
+        # int8_per_token_head (vLLM's convention): symmetric absmax/127
+        # scale per (token, head), rounded half away from zero, the fp32
+        # scale stored right after the row's D values.
+        kv_scale = tl.maximum(tl.max(tl.abs(y), axis=1) / 127.0, 1e-6)
+        y = y * (1.0 / kv_scale)[:, None]
+        y = tl.where(y >= 0, y + 0.5, y - 0.5)
+        y = tl.clamp(y, -128.0, 127.0)
+        tl.store(
+            (row + D).to(tl.pointer_type(tl.float32)), kv_scale, mask=kv_slot >= 0
+        )
     tl.store(dst, y.to(cache.dtype.element_ty), mask=(kv_slot >= 0)[:, None])
 
 
