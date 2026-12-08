@@ -88,11 +88,21 @@ class PosixOffloadingWorker(ThreadPoolFSWorker):
         if err != 0:
             raise RuntimeError(f"cuda copy failed: error {err}")
 
+    @staticmethod
+    def _touch(file_path: str) -> None:
+        # vLLM never deletes these files, so an external cleaner evicts by age.
+        # relatime mounts (tmpfs included) record only the first read after a
+        # write, so a block read every turn would look idle and be evicted
+        # first; stamp mtime on every use instead.
+        with contextlib.suppress(OSError):
+            os.utime(file_path)
+
     def write_block(self, file_path: str, ops: list[FileOp]) -> None:
         """Write to a temp file, then rename it into place, so readers never
         see a partial file."""
         # File names are content hashes: an existing file holds this block.
         if os.path.exists(file_path):
+            self._touch(file_path)
             return
         os.makedirs(os.path.dirname(file_path), exist_ok=True)
         tmp_path = f"{file_path}_{uuid.uuid4().hex}.tmp"
@@ -131,6 +141,7 @@ class PosixOffloadingWorker(ThreadPoolFSWorker):
                 self._copy(op.device_ptr, host, op.size_bytes, _H2D, stream)
         finally:
             os.close(fd)
+        self._touch(file_path)
 
     def shutdown_backend(self) -> None:
         logger.info("POSIX offloading worker shut down")
