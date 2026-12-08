@@ -554,23 +554,38 @@ def qsa_prepare(
     compress_ratio: int,
     mrope_section: tuple[int, int, int] | None,
     rope_pos_offset: int | None,
-    main_qkv: torch.Tensor,
-    main_q_norm_weight: torch.Tensor,
-    main_k_norm_weight: torch.Tensor,
-    main_eps: float,
-    main_kv_cache: torch.Tensor,
-    main_slot_mapping: torch.Tensor,
-    main_k_scale: float,
-    main_v_scale: float,
+    main_qkv: torch.Tensor | None = None,
+    main_q_norm_weight: torch.Tensor | None = None,
+    main_k_norm_weight: torch.Tensor | None = None,
+    main_eps: float = 0.0,
+    main_kv_cache: torch.Tensor | None = None,
+    main_slot_mapping: torch.Tensor | None = None,
+    main_k_scale: float = 1.0,
+    main_v_scale: float = 1.0,
     main_nvfp4: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Normalize Q, compress K, then update the circular raw state.
 
     Also prepares the main attention (QK-norm/RoPE, gate copy, K/V cache write)
     and returns its Q (in the cache's dtype, so FP8 with an FP8 cache; BF16 with
-    NVFP4) and gate.
+    NVFP4) and gate. With `main_qkv=None` only the indexer is prepared and None
+    is returned: where the main K/V write cannot run in this kernel (FlashInfer
+    writes NVFP4 on sm80, and Triton cannot lower FP8 there), the indexer still
+    gets one launch instead of separate norm, RoPE and store kernels.
     """
     num_tokens = q.shape[0]
+    prepare_main = main_qkv is not None
+    if not prepare_main:
+        # Placeholder BF16 main arguments so the kernel specializes without any
+        # FP8 pointer; the grid below launches no main programs.
+        d = q_norm_weight.numel()
+        main_qkv = q.new_empty(num_tokens, 4 * d)
+        main_q_norm_weight = main_k_norm_weight = q_norm_weight
+        main_kv_cache = q.new_empty(1, 1, 1, 2 * d)
+        main_slot_mapping = state_slots.new_empty(num_tokens)
+        main_nvfp4 = False
+    assert main_q_norm_weight is not None and main_k_norm_weight is not None
+    assert main_kv_cache is not None and main_slot_mapping is not None
     main_head_dim = main_q_norm_weight.numel()
     num_main_kv_heads = main_kv_cache.shape[2]
     num_main_q_heads = main_qkv.shape[1] // (2 * main_head_dim) - num_main_kv_heads
@@ -578,7 +593,7 @@ def qsa_prepare(
     main_q_dtype = torch.bfloat16 if main_nvfp4 else main_kv_cache.dtype
     main_q_out = torch.empty_like(main_gate_out, dtype=main_q_dtype)
     if num_tokens == 0:
-        return main_q_out, main_gate_out
+        return (main_q_out, main_gate_out) if prepare_main else None
     num_q_heads, head_dim = q_out.shape[1:]
     assert cos_sin_cache.shape[-1] * 2 == head_dim
     assert q.shape == (num_tokens, num_q_heads * head_dim)
@@ -614,7 +629,9 @@ def qsa_prepare(
         TILE_T_Q, TILE_H_Q = 2, 4
     num_k_work = k_work_metadata.shape[0]
     num_q_work = triton.cdiv(num_tokens, TILE_T_Q) * triton.cdiv(num_q_heads, TILE_H_Q)
-    num_main_work = num_tokens * (num_main_q_heads + num_main_kv_heads)
+    num_main_work = (
+        num_tokens * (num_main_q_heads + num_main_kv_heads) if prepare_main else 0
+    )
     grid_size = num_k_work + num_q_work + num_main_work
     # ~1 wave at num_warps=1 on B300; larger grids regress in decode (c=64,
     # dql=4 at 4,928 CTAs) and prefill (M >= 384).
@@ -685,7 +702,7 @@ def qsa_prepare(
         launch_pdl=use_pdl,
         num_warps=1,
     )
-    return main_q_out, main_gate_out
+    return (main_q_out, main_gate_out) if prepare_main else None
 
 
 __all__ = ["qsa_prepare"]

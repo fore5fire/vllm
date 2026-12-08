@@ -288,17 +288,53 @@ class QSAIndexer(nn.Module):
         compressed_key_cache = self.compressed_key_cache.kv_cache
 
         main_outputs: tuple[torch.Tensor, torch.Tensor] | None = None
-        if attn.use_fused_qsa_prepare:
-            if qkv is None or slot_mapping is None or main_kv_cache is None:
-                raise ValueError(
-                    "fused QSA prepare requires qkv, slot_mapping and main_kv_cache"
-                )
+        # Where the main K/V write cannot join the launch (attn prepares its own
+        # main attention), the indexer half still runs fused: the unfused path
+        # costs separate norm, RoPE and store kernels per layer, outside
+        # torch.compile.
+        indexer_only = (
+            not attn.use_fused_qsa_prepare
+            and self.use_fused_pre_indexer
+            and self.indexer_dtype == torch.bfloat16
+        )
+        if attn.use_fused_qsa_prepare or indexer_only:
             q = projected_q.new_empty(
                 num_tokens,
                 self.index_n_heads,
                 self.index_head_dim,
                 dtype=self.indexer_dtype,
             )
+        if indexer_only:
+            qsa_prepare(
+                projected_q,
+                raw_keys,
+                positions,
+                self.rotary_emb.cos_sin_cache,
+                self.q_layernorm.weight,
+                self.k_layernorm.weight,
+                self.q_layernorm.variance_epsilon,
+                q,
+                raw_key_state_cache.kv_cache,
+                raw_metadata.slot_mapping,
+                raw_metadata.block_table,
+                raw_metadata.query_start_loc,
+                raw_metadata.logical_positions,
+                compressed_key_cache,
+                compressed_metadata.slot_mapping,
+                compressed_metadata.k_work_metadata,
+                compress_ratio=self.compress_ratio,
+                mrope_section=getattr(self.rotary_emb, "mrope_section", None),
+                rope_pos_offset=(
+                    raw_key_state_cache.rope_position_offset
+                    if raw_key_state_cache.rope_position_cache is not None
+                    else None
+                ),
+            )
+        elif attn.use_fused_qsa_prepare:
+            if qkv is None or slot_mapping is None or main_kv_cache is None:
+                raise ValueError(
+                    "fused QSA prepare requires qkv, slot_mapping and main_kv_cache"
+                )
             main_kv_cache = main_kv_cache.transpose(1, 2)
             if attn.kv_cache_dtype in ("fp8", "fp8_e4m3"):
                 main_kv_cache = main_kv_cache.view(torch.float8_e4m3fn)
