@@ -111,3 +111,6 @@ class FSWorkerFactory:
 FSWorkerFactory.register_backend(
     "gds", "vllm.v1.kv_offload.fs.gds.worker", "GDSOffloadingWorker"
 )
+FSWorkerFactory.register_backend(
+    "posix", "vllm.v1.kv_offload.fs.posix.worker", "PosixOffloadingWorker"
+)
