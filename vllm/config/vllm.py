@@ -89,6 +89,8 @@ logger = init_logger(__name__)
 _QWEN4EXP_RECOVERSSM_ARCHS = (
     "Qwen4ExpForCausalLM",
     "Qwen4ExpForConditionalGeneration",
+    # The released checkpoint's name for the same model class.
+    "Qwen4MoeForConditionalGeneration",
     "Qwen4ExpMTP",
 )
 # Qwen3-Next / Qwen3.5 share the Qwen GDN layer (and its RecoverSSM path) with Qwen4Exp.
