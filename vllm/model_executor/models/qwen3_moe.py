@@ -45,6 +45,7 @@ from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     GateLinear,
 )
+from vllm.model_executor.layers.fused_moe.shared_expert_gate import sigmoid_gate_mul_
 from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
@@ -52,6 +53,7 @@ from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -129,9 +131,27 @@ class Qwen3MoeMLP(nn.Module):
         out, _ = self.down_proj(out)
 
         if self.expert_gate is not None:
-            out = F.sigmoid(self.expert_gate(x)[0]) * out
+            if self._fused_expert_gate(x, out):
+                sigmoid_gate_mul_(x, self.expert_gate.weight, out)
+            else:
+                out = F.sigmoid(self.expert_gate(x)[0]) * out
 
         return out
+
+    def _fused_expert_gate(self, x: torch.Tensor, out: torch.Tensor) -> bool:
+        # A one-unit unquantized gate is a dot product per token: fuse it with
+        # the sigmoid and the multiply (see shared_expert_gate.py).
+        g = self.expert_gate
+        return (
+            x.is_cuda
+            and x.dim() == 2
+            and x.stride(-1) == 1
+            and out.shape == x.shape
+            and out.stride(-1) == 1
+            and isinstance(getattr(g, "quant_method", None), UnquantizedLinearMethod)
+            and getattr(g, "bias", None) is None
+            and g.weight.shape[0] == 1
+        )
 
 
 class Qwen3MoeSparseMoeBlock(nn.Module):
