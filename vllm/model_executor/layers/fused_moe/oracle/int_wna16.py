@@ -3,7 +3,7 @@
 import sys
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from compressed_tensors.quantization import (
@@ -43,6 +43,7 @@ from vllm.model_executor.layers.fused_moe.oracle.base import (
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.humming import prioritize_humming
 from vllm.model_executor.layers.quantization.utils.marlin_utils import (
+    GPTQ_MARLIN_TILE,
     check_moe_marlin_supports_config,
     marlin_moe_padded_intermediate,
     marlin_moe_permute_scales,
@@ -58,6 +59,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.scalar_type import scalar_types
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.quantization.moe_wna16 import MoeWNA16Config
 
 logger = init_logger(__name__)
 
@@ -316,13 +320,19 @@ def _backend_incompatibility_reason(
         ):
             return "group activation ordering is not supported"
 
-    # Marlin only supports certain problem/group sizes.
-    allow_marlin = not isinstance(quant_config, MoeWNA16Config)
+    is_marlin = backend in (WNA16MoEBackend.MARLIN, WNA16MoEBackend.BATCHED_MARLIN)
 
-    if allow_marlin and backend in (
-        WNA16MoEBackend.MARLIN,
-        WNA16MoEBackend.BATCHED_MARLIN,
-    ):
+    if isinstance(quant_config, MoeWNA16Config):
+        if backend == WNA16MoEBackend.EMULATION:
+            return "the MoeWNA16 checkpoint layout is not supported"
+        if is_marlin:
+            return _moe_wna16_marlin_incompatibility_reason(
+                moe_config, quant_config, may_have_zp, may_have_bias
+            )
+        return None
+
+    # Marlin only supports certain problem/group sizes.
+    if is_marlin:
         if isinstance(
             quant_config,
             (AutoAWQConfig, AutoGPTQConfig, QuantizationArgs, WNA16WeightFormat),
@@ -340,13 +350,49 @@ def _backend_incompatibility_reason(
         ):
             return "Marlin not supported for this layer"
 
-    if not allow_marlin and backend in (
-        WNA16MoEBackend.MARLIN,
-        WNA16MoEBackend.BATCHED_MARLIN,
-        WNA16MoEBackend.EMULATION,
-    ):
-        return "the MoeWNA16 checkpoint layout is not supported"
+    return None
 
+
+def _moe_wna16_marlin_incompatibility_reason(
+    moe_config: FusedMoEConfig,
+    quant_config: "MoeWNA16Config",
+    may_have_zp: bool,
+    may_have_bias: bool,
+) -> str | None:
+    """Why Marlin cannot run a MoeWNA16 layer, or None.
+
+    Only the GPTQ packing with the implicit symmetric offset is the byte
+    layout `gptq_marlin_repack` reads; AWQ-format and asymmetric layers store
+    converted zero points Marlin has no repack for.
+    """
+    from vllm.model_executor.layers.quantization.moe_wna16 import (
+        moe_wna16_partition_group_size,
+    )
+
+    if (
+        quant_config.linear_quant_method != "gptq"
+        or quant_config.weight_bits != 4
+        or quant_config.has_zp
+        or may_have_zp
+        or may_have_bias
+    ):
+        return (
+            "only symmetric 4-bit GPTQ-format MoeWNA16 checkpoints without "
+            "expert bias are supported"
+        )
+
+    assert moe_config.intermediate_size_per_partition_unpadded is not None
+    group_size, _ = moe_wna16_partition_group_size(
+        quant_config.group_size,
+        moe_config.intermediate_size_per_partition_unpadded,
+        moe_config.hidden_dim,
+    )
+    # No tile padding: the repack reuses the loaded storage, so the Marlin
+    # weights must be exactly as large as the checkpoint's.
+    if group_size <= 0 or not check_moe_marlin_supports_config(
+        moe_config, group_size, allow_tile_padding=False
+    ):
+        return "Marlin not supported for this layer"
     return None
 
 
@@ -836,6 +882,92 @@ def _process_weights_marlin(
         w2_qzeros,
         w13_bias_out,
         w2_bias_out,
+    )
+
+
+# Bounds the GPU transient of the in-place MoeWNA16 repack: two chunks (the
+# K-first copy and the repacked output) are alive at once.
+_MOE_WNA16_MARLIN_REPACK_CHUNK_BYTES = 32 << 20
+
+
+def _repack_moe_wna16_marlin_in_place(
+    qweight: torch.Tensor, num_bits: int
+) -> torch.Tensor:
+    """Repack MoeWNA16 `[E, N, K * num_bits // 8]` uint8 weights into Marlin
+    tiles inside their own storage; returns the `[E, K // 16, N * num_bits // 2]`
+    int32 view of it.
+
+    The uint8 tensor is the byte view of the canonical N-first int32 layout,
+    and a Marlin weight takes as many bytes per expert as its source, so each
+    chunk of experts is overwritten by its own repack. Nothing the size of the
+    layer is allocated, and a host-resident (UVA) parameter stays where it is.
+    """
+    assert qweight.is_contiguous()
+    num_experts, size_n, _ = qweight.shape
+    pack_factor = 32 // num_bits
+    canonical = qweight.view(torch.int32)  # [E, N, K // pack_factor]
+    size_k = canonical.shape[2] * pack_factor
+    assert size_k % GPTQ_MARLIN_TILE == 0 and size_n % GPTQ_MARLIN_TILE == 0
+    marlin = canonical.view(
+        num_experts,
+        size_k // GPTQ_MARLIN_TILE,
+        size_n * GPTQ_MARLIN_TILE // pack_factor,
+    )
+
+    expert_bytes = qweight[0].numel() * qweight.element_size()
+    step = max(1, _MOE_WNA16_MARLIN_REPACK_CHUNK_BYTES // expert_bytes)
+    for start in range(0, num_experts, step):
+        # The copy detaches the chunk from the storage its repack overwrites.
+        k_first = canonical[start : start + step].transpose(1, 2).contiguous()
+        marlin[start : start + step] = ops.gptq_marlin_moe_repack(
+            k_first, size_k, size_n, num_bits
+        )
+    return marlin
+
+
+def _process_moe_wna16_weights_marlin(
+    layer: torch.nn.Module,
+    num_bits: int,
+    w13_qweight: torch.Tensor,
+    w2_qweight: torch.Tensor,
+    w13_scales: torch.Tensor,
+    w2_scales: torch.Tensor,
+) -> tuple[
+    torch.Tensor,  # w13_qweight
+    torch.Tensor,  # w2_qweight
+    torch.Tensor,  # w13_scales
+    torch.Tensor,  # w2_scales
+    torch.Tensor | None,  # w13_qzeros
+    torch.Tensor | None,  # w2_qzeros
+    torch.Tensor | None,  # w13_bias
+    torch.Tensor | None,  # w2_bias
+]:
+    """Marlin weight post-processing for symmetric GPTQ-format MoeWNA16 layers.
+
+    Inputs arrive as the MoeWNA16 loader leaves them: `[E, N, K_packed]` uint8
+    weights and `[E, N, K // group_size]` scales, with `group_size` already
+    reduced to `layer.group_size` so that no group straddles the TP shard.
+    """
+    group_size = layer.group_size
+
+    def permute_scales(scales: torch.Tensor) -> torch.Tensor:
+        scales = scales.transpose(1, 2).contiguous()  # [E, K // group_size, N]
+        return marlin_moe_permute_scales(
+            s=scales,
+            size_k=scales.shape[1] * group_size,
+            size_n=scales.shape[2],
+            group_size=group_size,
+        )
+
+    return (
+        _repack_moe_wna16_marlin_in_place(w13_qweight.data, num_bits),
+        _repack_moe_wna16_marlin_in_place(w2_qweight.data, num_bits),
+        permute_scales(w13_scales.data),
+        permute_scales(w2_scales.data),
+        None,
+        None,
+        None,
+        None,
     )
 
 
@@ -1763,6 +1895,19 @@ def convert_to_wna16_moe_kernel_format(
         from vllm.model_executor.layers.quantization.auto_gptq import (
             AutoGPTQConfig,
         )
+        from vllm.model_executor.layers.quantization.moe_wna16 import MoeWNA16Config
+
+        if isinstance(quant_config, MoeWNA16Config):
+            assert w13_qzeros is None and w2_qzeros is None
+            assert w13_bias is None and w2_bias is None
+            return _process_moe_wna16_weights_marlin(
+                layer,
+                quant_config.weight_bits,
+                w13,
+                w2,
+                w13_scale,
+                w2_scale,
+            )
 
         if isinstance(quant_config, AutoAWQConfig):
             num_bits = quant_config.weight_bits

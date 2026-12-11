@@ -234,6 +234,26 @@ def is_layer_skipped_quant(prefix: str, modules_to_not_convert: list[str]):
     return any(module_name in prefix for module_name in modules_to_not_convert)
 
 
+def moe_wna16_partition_group_size(
+    group_size: int, intermediate_size_per_partition: int, hidden_size: int
+) -> tuple[int, int]:
+    """The group size a TP rank runs with, and the factor it was divided by.
+
+    A checkpoint group may straddle the TP split of the intermediate dim
+    (640 // 2 = 320 is not a multiple of 128). Halving the group until it
+    divides both extents keeps every rank's groups whole; the loader then
+    repeats each scale by the returned factor, which leaves the dequantized
+    weights unchanged.
+    """
+    div_factor = 1
+    while group_size > 0 and (
+        intermediate_size_per_partition % group_size or hidden_size % group_size
+    ):
+        group_size //= 2
+        div_factor *= 2
+    return group_size, div_factor
+
+
 class MoeWNA16Method(FusedMoEMethodBase):
     """Linear method for MOE WNA16 (W8A16/W4A16) quantization.
 
@@ -284,16 +304,14 @@ class MoeWNA16Method(FusedMoEMethodBase):
     ):
         layer.quant_config = self.quant_config
         bit8_pack_factor = self.quant_config.bit8_pack_factor
-        group_size = self.quant_config.group_size
-        group_size_div_factor = 1
 
         # make intermediate_size and hidden_size divisible by group_size
         # we reduce the group size to ensure that
         # and we would repeat the loaded_weight later
-        while intermediate_size_per_partition % group_size or hidden_size % group_size:
-            group_size = group_size // 2
-            group_size_div_factor *= 2
-            assert group_size >= 32
+        group_size, group_size_div_factor = moe_wna16_partition_group_size(
+            self.quant_config.group_size, intermediate_size_per_partition, hidden_size
+        )
+        assert group_size_div_factor == 1 or group_size >= 32
         layer.group_size = group_size
         layer.group_size_div_factor = group_size_div_factor
 

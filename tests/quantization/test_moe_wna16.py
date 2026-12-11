@@ -101,6 +101,22 @@ def test_moe_wna16_accepts_channelwise_gptq_activation_order():
             ),
             False,
             False,
+            # The dummy config's 1-wide layer fits no Marlin thread tile.
+            "Marlin not supported for this layer",
+        ),
+        (
+            WNA16MoEBackend.EMULATION,
+            MoeWNA16Config(
+                linear_quant_method="gptq",
+                weight_bits=4,
+                group_size=128,
+                has_zp=False,
+                lm_head_quantized=False,
+                modules_to_not_convert=None,
+                full_config={},
+            ),
+            False,
+            False,
             "MoeWNA16 checkpoint layout",
         ),
         (
