@@ -3,7 +3,7 @@
 """Fused MoE utilities for GPTQ."""
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
 import torch
@@ -61,6 +61,10 @@ from vllm.platforms import current_platform
 from vllm.scalar_type import ScalarType, scalar_types
 
 if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.expert_banks import (
+        ExpertBanks,
+        MarlinExpertBank,
+    )
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
 
@@ -312,11 +316,7 @@ def fused_marlin_moe(
         # Set M to estimated valid tokens per rank
         M = math.ceil(M * E / global_num_experts)
 
-    # M block size selection logic
-    # TODO: tune this further for specific models
-    for block_size_m in [8, 16, 32, 48, 64]:
-        if M * topk / E / block_size_m < 0.9:
-            break
+    block_size_m = _marlin_moe_block_size_m(M, topk, E)
 
     sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
         topk_ids,
@@ -369,6 +369,127 @@ def fused_marlin_moe(
         return torch.sum(moe_output.view(-1, topk, K), dim=1, out=output)
     else:
         return moe_sum(moe_output, output, topk_ids, expert_map)
+
+
+def _marlin_moe_block_size_m(num_tokens: int, num_topk: int, num_experts: int) -> int:
+    # TODO: tune this further for specific models
+    for block_size_m in [8, 16, 32, 48, 64]:
+        if num_tokens * num_topk / num_experts / block_size_m < 0.9:
+            break
+    return block_size_m
+
+
+def fused_marlin_moe_banks(
+    hidden_states: torch.Tensor,
+    banks: "Sequence[MarlinExpertBank]",
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    quant_type_id: int,
+    global_num_experts: int,
+    activation: MoEActivation,
+    activation_func: Callable[..., None],
+    intermediate_cache13: torch.Tensor,
+    intermediate_cache2: torch.Tensor,
+    apply_router_weight_on_input: bool = False,
+    mul_topk_weights_in_gemm2: bool = True,
+) -> torch.Tensor:
+    """`fused_marlin_moe` over a layer's routed experts held in several banks
+    (see expert_banks.py), before the top-k reduction: returns the
+    `[M * topk, K]` per-route outputs.
+
+    Each bank's expert map routes only its own experts to it, so every
+    (token, expert) row of the intermediate caches is written by exactly one
+    bank's GEMMs and one activation and one reduction cover them all. A bank
+    no token routes to gets no blocks, and its GEMM reads none of its weights.
+    """
+    quant_type = ScalarType.from_id(quant_type_id)
+    M, K = hidden_states.size()
+    topk = topk_ids.size(1)
+    N = marlin_moe_intermediate_size(banks[0].w13, banks[0].w2)
+    w13_num_shards = 2 if activation.is_gated else 1
+    workspace = get_marlin_workspace(hidden_states.device)
+    assert hidden_states.is_contiguous()
+    assert topk_weights.dtype == torch.float32
+
+    cache1 = _resize_cache(intermediate_cache13, (M * topk, w13_num_shards * N))
+    cache2 = _resize_cache(intermediate_cache2, (M * topk, N))
+    cache3 = _resize_cache(intermediate_cache13, (M * topk, K))
+
+    blocks = []
+    for bank in banks:
+        block_size_m = _marlin_moe_block_size_m(
+            math.ceil(M * bank.num_experts / global_num_experts),
+            topk,
+            bank.num_experts,
+        )
+        sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+            topk_ids,
+            block_size_m,
+            global_num_experts,
+            bank.expert_map,
+            ignore_invalid_experts=True,
+        )
+        blocks.append(
+            (block_size_m, sorted_token_ids, expert_ids, num_tokens_post_padded)
+        )
+        ops.moe_wna16_marlin_gemm(
+            hidden_states,
+            cache1,
+            bank.w13,
+            None,
+            bank.w13_scale,
+            None,
+            None,
+            workspace,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            topk_weights,
+            moe_block_size=block_size_m,
+            top_k=topk,
+            mul_topk_weights=apply_router_weight_on_input,
+            b_q_type=quant_type,
+            size_m=M,
+            size_n=w13_num_shards * N,
+            size_k=K,
+            use_atomic_add=False,
+            use_fp32_reduce=True,
+            is_zp_float=False,
+        )
+
+    activation_func(
+        activation, cache2, cache1.view(-1, w13_num_shards * N), topk_ids=topk_ids
+    )
+
+    for bank, (block_size_m, sorted_token_ids, expert_ids, npad) in zip(
+        banks, blocks
+    ):
+        ops.moe_wna16_marlin_gemm(
+            cache2,
+            cache3,
+            bank.w2,
+            None,
+            bank.w2_scale,
+            None,
+            None,
+            workspace,
+            sorted_token_ids,
+            expert_ids,
+            npad,
+            topk_weights,
+            moe_block_size=block_size_m,
+            top_k=1,
+            mul_topk_weights=mul_topk_weights_in_gemm2
+            and not apply_router_weight_on_input,
+            b_q_type=quant_type,
+            size_m=M * topk,
+            size_n=K,
+            size_k=N,
+            use_atomic_add=False,
+            use_fp32_reduce=True,
+            is_zp_float=False,
+        )
+    return cache3
 
 
 def batched_fused_marlin_moe(
@@ -662,6 +783,10 @@ class MarlinExpertsBase(mk.FusedMoEExpertsModular):
 class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
     """Marlin-based fused MoE expert implementation."""
 
+    # Set when the layer's routed experts are split between GPU and host
+    # memory; `apply` then takes them from here, not from w1/w2.
+    expert_banks: "ExpertBanks | None" = None
+
     @staticmethod
     def prepare_fp8_weights(
         layer: "RoutedExperts",
@@ -751,6 +876,10 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
                 "post_gemm2_hook needs unweighted GEMM2 rows; it supports neither "
                 "router weights on the input nor LoRA."
             )
+        if ctx is not None and self.expert_banks is not None:
+            raise NotImplementedError(
+                "LoRA does not support routed experts split by moe_expert_rankings."
+            )
         if ctx is None:
 
             def finalize_expert_output(input, output, topk_ids, expert_map):
@@ -763,6 +892,32 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
                     )
                     return
                 self.moe_sum(input, output, topk_ids, expert_map)
+
+            if self.expert_banks is not None:
+                assert expert_map is None and self.w1_zp is None
+                assert self.w1_bias is None and self.g1_alphas is None
+                moe_output = fused_marlin_moe_banks(
+                    hidden_states=hidden_states,
+                    banks=self.expert_banks.banks_for(hidden_states.size(0)),
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    quant_type_id=self.quant_type_id,
+                    global_num_experts=global_num_experts,
+                    activation=activation,
+                    activation_func=self.activation,
+                    # Swapped as in fused_marlin_moe below; see workspace_shapes().
+                    intermediate_cache13=workspace2,
+                    intermediate_cache2=workspace13,
+                    apply_router_weight_on_input=apply_router_weight_on_input,
+                    mul_topk_weights_in_gemm2=not hooked,
+                )
+                finalize_expert_output(
+                    moe_output.view(-1, topk_ids.size(1), hidden_states.size(1)),
+                    output,
+                    topk_ids,
+                    None,
+                )
+                return
 
             fused_marlin_moe(
                 hidden_states=hidden_states,

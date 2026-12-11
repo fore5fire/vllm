@@ -54,6 +54,10 @@ from vllm.distributed.parallel_state import (
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
+from vllm.model_executor.layers.fused_moe.route_counts import (
+    RouteCounter,
+    maybe_create_route_counter,
+)
 from vllm.model_executor.layers.mamba.checkpoint import (
     align_mamba_prefill_checkpoints,
 )
@@ -387,6 +391,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.eplb = EPLBController(self.parallel_config, self.device)
         # The AuxOutput Connector owns R3 capture, copying, and storage.
         self.aux_output_connector: AuxOutputWorkerConnector | None = None
+        self.route_counter: RouteCounter | None = None
 
         set_offloader(create_offloader(self.vllm_config.offload_config))
 
@@ -460,6 +465,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.speculator.free_unused_weights(self.model)
         time_after_load = time.perf_counter()
 
+        self.route_counter = maybe_create_route_counter(
+            self.vllm_config, self.model, self.device
+        )
         self.model_memory_usage = m.consumed_memory
         logger.info(
             "Model loading took %s GiB memory and %.6f seconds",
@@ -1905,6 +1913,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Get batch descriptor and sync across DP ranks.
         num_reqs = len(scheduler_output.num_scheduled_tokens)
         num_toks = scheduler_output.total_num_scheduled_tokens
+        if self.route_counter is not None and not dummy_run:
+            self.route_counter.begin_step(decode_only=num_toks == num_reqs)
         max_query_len: int | None = max(scheduler_output.num_scheduled_tokens.values())
         batch_req_state, uniform_tok_count = self.gather_batch_req_state(
             scheduler_output, dummy_run
@@ -2574,6 +2584,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # https://github.com/ROCm/rocm-systems/issues/13018
             CUDAGraphWrapper.clear_all_graphs()
             BreakableCUDAGraphWrapper.clear_all_graphs()
+        if self.route_counter is not None:
+            self.route_counter.write()
         if self.aux_output_connector is not None:
             self.aux_output_connector.close()
         set_offloader(None)

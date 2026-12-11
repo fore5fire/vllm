@@ -5,7 +5,9 @@ from typing import Any
 
 import torch
 
+from vllm.config import get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_rank, get_tp_group
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEConfig,
     FusedMoEMethodBase,
@@ -16,6 +18,12 @@ from vllm.model_executor.layers.fused_moe import (
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
 )
+from vllm.model_executor.layers.fused_moe.expert_banks import (
+    ExpertBanks,
+    plan_host_experts,
+    split_expert_banks,
+)
+from vllm.model_executor.layers.fused_moe.experts.marlin_moe import MarlinExperts
 from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
     WNA16MoEBackend,
     convert_to_wna16_moe_kernel_format,
@@ -47,6 +55,8 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 from vllm.platforms import current_platform
+
+logger = init_logger(__name__)
 
 
 class MoeWNA16Config(QuantizationConfig):
@@ -450,6 +460,52 @@ class MoeWNA16Method(FusedMoEMethodBase):
             routing_tables=layer._expert_routing_tables(),
         )
         self.moe_kernel.fused_experts.process_weights_after_loading(layer)
+        if (banks := getattr(layer, "expert_banks", None)) is not None:
+            assert isinstance(self.moe_kernel.fused_experts, MarlinExperts)
+            self.moe_kernel.fused_experts.expert_banks = banks
+
+    def _maybe_split_expert_banks(self, layer: RoutedExperts) -> None:
+        """Keep the routed experts `moe_expert_rankings` places in host memory
+        there, as a second bank beside the layer's (now smaller) weights."""
+        if self.experts_cls is not MarlinExperts:
+            return
+        from vllm.model_executor.models.utils import extract_layer_index
+
+        names = ("w13_qweight", "w2_qweight", "w13_scales", "w2_scales")
+        params = [getattr(layer, name) for name in names]
+        expert_bytes = sum(p[0].numel() * p.element_size() for p in params)
+        host_experts = plan_host_experts(
+            extract_layer_index(layer.layer_name),
+            layer.global_num_experts,
+            expert_bytes,
+        )
+        if not host_experts:
+            return
+        from vllm.model_executor.offloader.base import should_pin_memory
+
+        if any(getattr(p, "_vllm_is_uva_offloaded", False) for p in params):
+            logger.warning_once(
+                "moe_expert_rankings ignores MoE layers whose routed experts "
+                "cpu_offload_params already keeps in host memory."
+            )
+            return
+        if layer.local_num_experts != layer.global_num_experts:
+            raise ValueError("moe_expert_rankings does not support expert parallel.")
+
+        gpu, host = split_expert_banks(
+            [p.data for p in params], host_experts, pin_memory=should_pin_memory()
+        )
+        # Rebind rather than replace_parameter, which would copy the GPU bank
+        # into the loaded storage and keep every expert's memory.
+        for p, t in zip(params, (gpu.w13, gpu.w2, gpu.w13_scale, gpu.w2_scale)):
+            p.data = t
+        # plan_host_experts found the config, so it is set.
+        stage_tokens = (
+            get_current_vllm_config().offload_config.uva.moe_expert_stage_tokens
+        )
+        layer.expert_banks = ExpertBanks(gpu, host, stage_tokens)
+        if layer.w13_qweight.is_cuda:
+            torch.cuda.empty_cache()
 
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         has_zp = self.quant_config.has_zp
@@ -493,6 +549,8 @@ class MoeWNA16Method(FusedMoEMethodBase):
             assert w13_qzeros is not None and w2_qzeros is not None
             replace_parameter(layer, "w13_qzeros", w13_qzeros)
             replace_parameter(layer, "w2_qzeros", w2_qzeros)
+        else:
+            self._maybe_split_expert_banks(layer)
 
         self._setup_kernel(layer)
 

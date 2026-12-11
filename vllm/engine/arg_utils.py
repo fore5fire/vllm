@@ -586,6 +586,12 @@ class EngineArgs:
     offload_backend: str = OffloadConfig.offload_backend
     cpu_offload_gb: float = UVAOffloadConfig.cpu_offload_gb
     cpu_offload_params: set[str] = get_field(UVAOffloadConfig, "cpu_offload_params")
+    moe_expert_rankings: str | None = UVAOffloadConfig.moe_expert_rankings
+    moe_expert_offload_gb: float = UVAOffloadConfig.moe_expert_offload_gb
+    moe_expert_min_gpu: int = UVAOffloadConfig.moe_expert_min_gpu
+    moe_expert_stage_tokens: int = UVAOffloadConfig.moe_expert_stage_tokens
+    moe_route_counts_path: str | None = UVAOffloadConfig.moe_route_counts_path
+    moe_route_counts_interval_s: float = UVAOffloadConfig.moe_route_counts_interval_s
     offload_group_size: int = PrefetchOffloadConfig.offload_group_size
     offload_num_in_group: int = PrefetchOffloadConfig.offload_num_in_group
     offload_prefetch_step: int = PrefetchOffloadConfig.offload_prefetch_step
@@ -1483,6 +1489,17 @@ class EngineArgs:
         offload_group.add_argument(
             "--cpu-offload-params", **uva_kwargs["cpu_offload_params"]
         )
+        for name in (
+            "moe_expert_rankings",
+            "moe_expert_offload_gb",
+            "moe_expert_min_gpu",
+            "moe_expert_stage_tokens",
+            "moe_route_counts_path",
+            "moe_route_counts_interval_s",
+        ):
+            offload_group.add_argument(
+                "--" + name.replace("_", "-"), **uva_kwargs[name]
+            )
         offload_group.add_argument(
             "--offload-group-size",
             **prefetch_kwargs["offload_group_size"],
@@ -2936,6 +2953,12 @@ class EngineArgs:
             uva=UVAOffloadConfig(
                 cpu_offload_gb=self.cpu_offload_gb,
                 cpu_offload_params=self.cpu_offload_params,
+                moe_expert_rankings=self.moe_expert_rankings,
+                moe_expert_offload_gb=self.moe_expert_offload_gb,
+                moe_expert_min_gpu=self.moe_expert_min_gpu,
+                moe_expert_stage_tokens=self.moe_expert_stage_tokens,
+                moe_route_counts_path=self.moe_route_counts_path,
+                moe_route_counts_interval_s=self.moe_route_counts_interval_s,
             ),
             prefetch=PrefetchOffloadConfig(
                 offload_group_size=self.offload_group_size,

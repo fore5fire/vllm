@@ -43,6 +43,46 @@ class UVAOffloadConfig:
     This allows distinguishing parameters like "w2_weight" and "w2_weight_scale".
     """
 
+    moe_expert_rankings: str | None = None
+    """Path to a routed-expert counts file (the JSON `moe_route_counts_path`
+    writes). With `moe_expert_offload_gb` > 0, the globally least-routed
+    (layer, expert) pairs are kept in pinned host memory and read over the
+    interconnect, while every other routed expert stays in GPU memory; each MoE
+    layer then runs its experts as two banks, one per memory. Ranking by
+    expert rather than by whole parameter keeps the experts most tokens use on
+    the GPU for the same GPU memory saving. Supported for int4 MoE WNA16 layers
+    on the Marlin MoE kernel; other layers ignore it. Routed experts selected
+    this way must not also match `cpu_offload_params`."""
+
+    moe_expert_offload_gb: float = Field(default=0, ge=0)
+    """GiB of routed-expert weights (with their scales) per GPU to keep in
+    pinned host memory, chosen by `moe_expert_rankings`. Separate from
+    `cpu_offload_gb`, which still applies to the parameters
+    `cpu_offload_params` selects."""
+
+    moe_expert_min_gpu: int = Field(default=64, ge=1)
+    """Fewest routed experts of each MoE layer that stay in GPU memory when
+    `moe_expert_rankings` places experts, however rarely they are routed: a
+    ranking taken from little traffic must not empty a layer."""
+
+    moe_expert_stage_tokens: int = Field(default=0, ge=0)
+    """Steps with at least this many tokens copy each layer's host-resident
+    experts into a GPU buffer once and run them from there, instead of
+    reading them over the interconnect for every block of tokens. The buffer
+    is one layer's host-resident experts, allocated for the duration of the
+    layer. Never used while a CUDA graph is captured. 0 disables it."""
+
+    moe_route_counts_path: str | None = None
+    """Write, per MoE layer, how many times each routed expert was selected
+    while serving, to this JSON file (TP rank 0 writes; ranks route alike).
+    Counts accumulate on the GPU, also inside CUDA graphs, and are read back
+    every `moe_route_counts_interval_s` seconds and at shutdown. Steps where
+    every request decodes one token are also counted on their own. The file
+    is the input `moe_expert_rankings` takes."""
+
+    moe_route_counts_interval_s: float = Field(default=60.0, gt=0)
+    """Seconds between writes of `moe_route_counts_path`."""
+
 
 @config
 class PrefetchOffloadConfig:
