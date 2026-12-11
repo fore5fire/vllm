@@ -492,6 +492,11 @@ class MoeWNA16Method(FusedMoEMethodBase):
         if layer.local_num_experts != layer.global_num_experts:
             raise ValueError("moe_expert_rankings does not support expert parallel.")
 
+        if params[0].is_cuda:
+            # Release the previous layers' freed expert storage first: the
+            # caching allocator would hand those blocks, a little larger than
+            # the GPU bank, to it whole, and keep the difference unusable.
+            torch.cuda.empty_cache()
         gpu, host = split_expert_banks(
             [p.data for p in params], host_experts, pin_memory=should_pin_memory()
         )
@@ -504,8 +509,6 @@ class MoeWNA16Method(FusedMoEMethodBase):
             get_current_vllm_config().offload_config.uva.moe_expert_stage_tokens
         )
         layer.expert_banks = ExpertBanks(gpu, host, stage_tokens)
-        if layer.w13_qweight.is_cuda:
-            torch.cuda.empty_cache()
 
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         has_zp = self.quant_config.has_zp
