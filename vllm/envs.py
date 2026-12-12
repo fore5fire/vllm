@@ -230,6 +230,7 @@ if TYPE_CHECKING:
     ] = "relax"
     VLLM_USE_FUSED_MOE_GROUPED_TOPK: bool = True
     VLLM_MOE_SKIP_PADDING: bool = True
+    VLLM_QWEN4_EXP_MTP_INT4_EXPERTS: bool = False
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_HYBRID_EP_MOE: bool = False
@@ -1773,6 +1774,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Under DP, TRT-LLM block-FP8/MXFP8 monolithic MoE then takes vLLM's
     # routing instead of routing from logits; 0 restores the kernel's routing.
     "VLLM_MOE_SKIP_PADDING": lambda: bool(int(os.getenv("VLLM_MOE_SKIP_PADDING", "1"))),
+    # Qwen4Exp MTP with an INC int4 target: round the draft's BF16 routed
+    # experts to the target's int4 format at load (4x less memory; only the
+    # draft's acceptance can change, never the verified output).
+    "VLLM_QWEN4_EXP_MTP_INT4_EXPERTS": lambda: bool(
+        int(os.getenv("VLLM_QWEN4_EXP_MTP_INT4_EXPERTS", "0"))
+    ),
     # Step5 SP dense/shared MLPs: opt into TP-sharded weights with AG/RS
     # instead of replicated weights and local-token computation.
     "VLLM_STEP5_SHARD_SP_SHARED_EXPERT": lambda: bool(

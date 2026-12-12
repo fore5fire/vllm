@@ -493,3 +493,67 @@ def test_qwen4_exp_model_state_pads_replayed_request_range(state_cls) -> None:
         model_state.ple_query_start_loc[:3], torch.tensor([0, 2, 5], dtype=torch.int32)
     )
     assert torch.all(model_state.ple_query_start_loc[3:] >= 5)
+
+
+def test_qwen4_exp_nvidia_mtp_skips_target_shared_weights() -> None:
+    """The draft never loads the embedding or lm_head the target lends it, and
+    still reports them loaded."""
+    mtp_module = import_module("vllm.models.qwen4_exp.nvidia.mtp")
+    model = object.__new__(mtp_module.Qwen4ExpMTP)
+    torch.nn.Module.__init__(model)
+    model.model = torch.nn.Module()
+    with torch.device("meta"):
+        model.model.embed_tokens = torch.nn.Embedding(8, 4)
+        model.lm_head = torch.nn.Linear(4, 8, bias=False)
+    model.model.fc_hidden = torch.nn.Linear(4, 4, bias=False)
+
+    fed: list[str] = []
+
+    class Loader:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def load_weights(self, weights, mapper=None):
+            fed.extend(name for name, _ in weights)
+            return set(fed)
+
+    checkpoint = [
+        ("model.language_model.embed_tokens.weight", torch.zeros(8, 4)),
+        ("lm_head.weight", torch.zeros(8, 4)),
+        ("mtp.fc_hidden.weight", torch.zeros(4, 4)),
+    ]
+    with patch.object(mtp_module, "AutoWeightsLoader", Loader):
+        loaded = model.load_weights(iter(checkpoint))
+
+    assert fed == ["model.fc_hidden.weight"]
+    assert loaded == {
+        "model.fc_hidden.weight",
+        "model.embed_tokens.weight",
+        "lm_head.weight",
+    }
+    assert model.model.embed_tokens.weight.is_meta
+
+
+def test_qwen4_exp_mtp_rtn_int4_gptq_layout() -> None:
+    """rtn_int4_gptq emits the GPTQ layout moe_wna16 reads (qweight.T viewed as
+    uint8, low nibble first, +8 offset) and dequantizes to within half a step."""
+    from vllm.models.qwen4_exp.nvidia.mtp import rtn_int4_gptq
+
+    torch.manual_seed(0)
+    out_features, in_features, group = 48, 256, 128
+    weight = torch.randn(out_features, in_features, dtype=torch.bfloat16)
+    qweight, scales = rtn_int4_gptq(weight, group)
+    assert qweight.dtype == torch.int32
+    assert qweight.shape == (in_features // 8, out_features)
+    assert scales.dtype == torch.float16
+    assert scales.shape == (in_features // group, out_features)
+
+    # moe_wna16_weight_loader: qweight.T.contiguous().view(torch.uint8)
+    packed = qweight.t().contiguous().view(torch.uint8)
+    nibbles = torch.stack([packed & 0xF, packed >> 4], dim=-1).reshape(
+        out_features, in_features
+    )
+    step = scales.float().t().repeat_interleave(group, dim=1)
+    dequant = (nibbles.float() - 8) * step
+    err = (dequant - weight.float()).abs()
+    assert torch.all(err <= step / 2 + 1e-3)

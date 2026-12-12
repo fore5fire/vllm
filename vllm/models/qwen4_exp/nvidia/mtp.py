@@ -121,6 +121,52 @@ def _remap_mtp_weight_name(name: str) -> str | None:
     return None
 
 
+_MTP_EXPERT_WEIGHT = re.compile(
+    r"^mtp\.layers\.\d+\.mlp\.experts\.\d+\.(?:gate|up|down)_proj\.weight$"
+)
+
+
+def rtn_int4_gptq(
+    weight: torch.Tensor, group_size: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Round a [out, in] weight to symmetric int4 in the GPTQ checkpoint layout:
+    qweight int32 [in // 8, out] (eight 4-bit values along `in`, lowest nibble
+    first, stored with +8 offset) and float16 scales [in // group_size, out]."""
+    out_features, in_features = weight.shape
+    w = weight.t().float().reshape(in_features // group_size, group_size, -1)
+    # GPTQ symmetric: the range [-amax, amax] spans the 15 steps of 4 bits.
+    scales = (w.abs().amax(dim=1, keepdim=True) * 2 / 15).clamp_min(1e-10)
+    q = (torch.round(w / scales) + 8).clamp_(0, 15).to(torch.int32)
+    q = q.reshape(in_features // 8, 8, out_features)
+    shifts = torch.arange(0, 32, 4, dtype=torch.int32).view(1, 8, 1)
+    qweight = (q << shifts).sum(dim=1, dtype=torch.int64)
+    qweight = torch.where(qweight >= 2**31, qweight - 2**32, qweight).to(torch.int32)
+    return qweight, scales.squeeze(1).to(torch.float16)
+
+
+def _with_int4_mtp_experts(
+    quant_config, num_mtp_layers: int, mtp_start_layer_idx: int
+):
+    """The draft quant config with the MTP routed experts declared int4 in the
+    target's format, so they load as rounded by rtn_int4_gptq."""
+    from vllm.model_executor.layers.quantization.inc.inc import INCConfig
+
+    if not isinstance(quant_config, INCConfig) or quant_config.weight_bits != 4:
+        raise ValueError(
+            "VLLM_QWEN4_EXP_MTP_INT4_EXPERTS needs an int4 INC/AutoRound target."
+        )
+    extra = dict(quant_config.extra_config or {})
+    for i in range(num_mtp_layers):
+        extra[f"mtp.layers.{mtp_start_layer_idx + i}.mlp.experts"] = {
+            "bits": 4,
+            "group_size": quant_config.group_size,
+            "sym": True,
+            "data_type": "int",
+        }
+    quant_config.extra_config = extra
+    return quant_config
+
+
 def _make_draft_vllm_config(
     vllm_config: VllmConfig,
     mtp_start_layer_idx: int,
@@ -132,6 +178,10 @@ def _make_draft_vllm_config(
         raise ValueError("speculative_config.draft_model_config must be set")
 
     draft_quant_config = get_draft_quant_config(vllm_config)
+    if envs.VLLM_QWEN4_EXP_MTP_INT4_EXPERTS:
+        draft_quant_config = _with_int4_mtp_experts(
+            draft_quant_config, num_mtp_layers, mtp_start_layer_idx
+        )
 
     # inject packed and ignored modules to the quantization config of draft model
     if draft_quant_config is not None:
@@ -200,7 +250,12 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         self.hidden_size = config.hidden_size
         self.hc_count = config.hc_count
 
-        self.embed_tokens = VocabParallelEmbedding(self.vocab_size, self.hidden_size)
+        # The proposer installs the target's embedding here (load_eagle_model);
+        # a materialized copy would stay allocated alongside it.
+        with torch.device("meta"):
+            self.embed_tokens = VocabParallelEmbedding(
+                self.vocab_size, self.hidden_size
+            )
         draft_vllm_config = _make_draft_vllm_config(
             vllm_config,
             self.mtp_start_layer_idx,
@@ -461,12 +516,14 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
         if config.tie_word_embeddings:
             self.lm_head = self.model.embed_tokens
         else:
-            self.lm_head = ParallelLMHead(
-                config.vocab_size,
-                config.hidden_size,
-                quant_config=self.quant_config,
-                prefix=maybe_prefix(prefix, "lm_head"),
-            )
+            # Replaced by the target's lm_head, like embed_tokens above.
+            with torch.device("meta"):
+                self.lm_head = ParallelLMHead(
+                    config.vocab_size,
+                    config.hidden_size,
+                    quant_config=self.quant_config,
+                    prefix=maybe_prefix(prefix, "lm_head"),
+                )
 
         self.logits_processor = LogitsProcessor(config.vocab_size)
         self.make_empty_intermediate_tensors = (
@@ -502,10 +559,29 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
         return self.logits_processor(self.lm_head, hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        def remap_weight_names():
+        shared = ("model.embed_tokens.", "lm_head.")
+        int4_group = (
+            self.quant_config.group_size
+            if envs.VLLM_QWEN4_EXP_MTP_INT4_EXPERTS
+            else None
+        )
+
+        def rounded(weights):
             for name, weight in weights:
+                stem = name.removeprefix("model.")
+                if int4_group is None or not _MTP_EXPERT_WEIGHT.match(stem):
+                    yield name, weight
+                    continue
+                qweight, scales = rtn_int4_gptq(weight, int4_group)
+                base = name.removesuffix(".weight")
+                yield f"{base}.qweight", qweight
+                yield f"{base}.scales", scales
+
+        def remap_weight_names():
+            for name, weight in rounded(weights):
                 remapped_name = _remap_mtp_weight_name(name)
-                if remapped_name is not None:
+                # The target's embedding and lm_head replace the draft's.
+                if remapped_name is not None and not remapped_name.startswith(shared):
                     yield remapped_name, weight
 
         mapper = WeightsMapper(
@@ -515,7 +591,10 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
             self,
             ignore_unexpected_suffixes=_QWEN4_EXP_IGNORED_MISSING_SUFFIXES.copy(),
         )
-        return loader.load_weights(remap_weight_names(), mapper=mapper)
+        loaded = loader.load_weights(remap_weight_names(), mapper=mapper)
+        return loaded | {
+            name for name, _ in self.named_parameters() if name.startswith(shared)
+        }
 
 
 __all__ = ["Qwen4ExpMTP", "Qwen4ExpMultiTokenPredictor"]
