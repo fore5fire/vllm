@@ -68,7 +68,9 @@ def empty_pinned(
 _pending: list[tuple[torch.Tensor, list[int]]] = []
 
 
-def place_pending_host_memory(drop_cache_files: Sequence[str] = ()) -> None:
+def place_pending_host_memory(
+    drop_cache_files: Sequence[str] = (), node: int | None = None
+) -> None:
     """Touch the rows of every pending `empty_pinned(..., row_heat=...)`
     tensor of this process, hottest (most-routed) first over all of them,
     then register them with CUDA.
@@ -81,6 +83,11 @@ def place_pending_host_memory(drop_cache_files: Sequence[str] = ()) -> None:
     cache of `drop_cache_files` (the checkpoint, read at every start) is
     dropped first: the kernel does not reclaim it for an allocation that can
     spill to another node.
+
+    `node`: touch from that NUMA node's CPUs instead. One node's memory
+    serves at most ~60 GB/s to all four GPUs (15 GB/s each); with two GPUs
+    reading each node, the box measured 25 GB/s each from the GPUs' own node
+    and ~19 GB/s from the other.
     """
     import os
 
@@ -100,11 +107,49 @@ def place_pending_host_memory(drop_cache_files: Sequence[str] = ()) -> None:
         for i, (_, heats) in enumerate(_pending)
         for row, heat in enumerate(heats)
     )
-    for _, i, row in order:
-        _pending[i][0][row].zero_()
+    affinity = os.sched_getaffinity(0)
+    if node is not None:
+        os.sched_setaffinity(0, _node_cpus(node))
+    try:
+        # memset on this thread: torch's CPU kernels would run on its
+        # intra-op threads, which keep their own affinity.
+        for _, i, row in order:
+            _touch(_pending[i][0][row])
+    finally:
+        os.sched_setaffinity(0, affinity)
     for tensor, _ in _pending:
         _register_pinned(tensor)
     _pending.clear()
+
+
+def _touch(row: torch.Tensor) -> None:
+    import ctypes
+
+    ctypes.memset(row.data_ptr(), 0, row.numel() * row.element_size())
+
+
+def _node_cpus(node: int) -> set[int]:
+    with open(f"/sys/devices/system/node/node{node}/cpulist") as f:
+        spec = f.read().strip()
+    cpus: set[int] = set()
+    for part in spec.split(","):
+        first, _, last = part.partition("-")
+        cpus.update(range(int(first), int(last or first) + 1))
+    return cpus
+
+
+def host_numa_node() -> int | None:
+    """The NUMA node of this TP rank's host experts, from
+    VLLM_EXPERT_BANKS_NUMA (comma-separated, one node per TP rank)."""
+    import vllm.envs as envs
+
+    spec = envs.VLLM_EXPERT_BANKS_NUMA
+    if not spec:
+        return None
+    from vllm.distributed import get_tensor_model_parallel_rank
+
+    nodes = [int(n) for n in spec.split(",")]
+    return nodes[get_tensor_model_parallel_rank() % len(nodes)]
 
 
 def _register_pinned(tensor: torch.Tensor) -> None:

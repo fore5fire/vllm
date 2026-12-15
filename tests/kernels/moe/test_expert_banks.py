@@ -673,17 +673,17 @@ def test_pending_host_memory_is_registered_hottest_first(monkeypatch):
     from vllm.model_executor.layers.fused_moe import expert_banks as eb
 
     touched = []
-    real_zero = torch.Tensor.zero_
+    real_touch = eb._touch
     a = eb.empty_pinned((3, 8), torch.uint8, row_heat=[1, 9, 0])
     b = eb.empty_pinned((2, 8), torch.uint8, row_heat=[5, 7])
     ids = {a.data_ptr(): "a", b.data_ptr(): "b"}
 
-    def zero(t):
+    def touch(t):
         base = t.untyped_storage().data_ptr()
         touched.append((ids.get(base), (t.data_ptr() - base) // 8))
-        return real_zero(t)
+        return real_touch(t)
 
-    monkeypatch.setattr(torch.Tensor, "zero_", zero)
+    monkeypatch.setattr(eb, "_touch", touch)
     assert not a.is_pinned()
     eb.place_pending_host_memory()
     assert touched == [("a", 1), ("b", 1), ("b", 0), ("a", 0), ("a", 2)]
@@ -719,3 +719,28 @@ def test_balanced_split_equalizes_host_traffic(monkeypatch, tmp_path):
     traffic = [b * sum(counts[e] for e in s) for b, s in ((5, wide), (4, narrow))]
     assert abs(traffic[0] - traffic[1]) <= 0.1 * max(traffic)
     assert abs(2 * 5 * len(wide) + 2 * 4 * len(narrow) - 4 * 4.5 * 20) <= 5
+
+
+def test_pending_host_memory_touched_from_the_given_node(monkeypatch):
+    import os
+
+    from vllm.model_executor.layers.fused_moe import expert_banks as eb
+
+    nodes = sorted(
+        int(d[4:]) for d in os.listdir("/sys/devices/system/node") if d[4:].isdigit()
+    )
+    node = nodes[0]
+    seen = []
+    real_touch = eb._touch
+
+    def touch(t):
+        seen.append(os.sched_getaffinity(0))
+        return real_touch(t)
+
+    before = os.sched_getaffinity(0)
+    eb.empty_pinned((2, 8), torch.uint8, row_heat=[1, 2])
+    monkeypatch.setattr(eb, "_touch", touch)
+    eb.place_pending_host_memory(node=node)
+    assert seen and all(s == eb._node_cpus(node) & s for s in seen)
+    assert all(s <= eb._node_cpus(node) for s in seen)
+    assert os.sched_getaffinity(0) == before

@@ -50,6 +50,7 @@ from vllm.model_executor.layers.fused_moe.expert_banks import (
     empty_pinned,
     expert_map_of,
     host_bank_from_cpu,
+    host_numa_node,
     host_row_heat,
     place_pending_host_memory,
     plan_host_experts,
@@ -272,7 +273,7 @@ class Exl3MoEMethod(FusedMoEMethodBase):
                 return True if return_success else None
             assert self._layout is not None
             # The first weight of the model: every layer's host bank exists.
-            place_pending_host_memory(_checkpoint_files())
+            place_pending_host_memory(_checkpoint_files(), host_numa_node())
             if loaded_weight.dim() > 3 or not 0 <= expert_id < self._layout.num_experts:
                 raise ValueError(
                     f"{weight_name}: EXL3 experts load one expert at a time"
