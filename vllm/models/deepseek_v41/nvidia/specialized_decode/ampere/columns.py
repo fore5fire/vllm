@@ -27,8 +27,6 @@ the TP group's all-gather for shapes it does not take (more than
 Every rank makes the same calls, so all take the same path.
 """
 
-from typing import TYPE_CHECKING, cast
-
 import torch
 
 from vllm.config import VllmConfig
@@ -39,27 +37,23 @@ from vllm.platforms import current_platform
 from .all_gather import AmpereAllGather
 from .all_reduce import FRAGMENT_BYTES, MAX_ROWS
 
-if TYPE_CHECKING:
-    from vllm.distributed.device_communicators.cuda_communicator import (
-        CudaCommunicator,
-    )
-
 # The side-by-side all-gathers by the bytes of a rank's row.
 _gathers: dict[int, AmpereAllGather] = {}
 
 
 def supports_column_gathers(vllm_config: VllmConfig) -> bool:
     """Whether the model gathers its logits and Engram columns with the
-    Lamport kernel: on SM80 and SM90 at TP 2, 4 or 8 where vLLM's custom
-    all-reduce runs, so the GPUs are fully connected with peer access.
+    Lamport kernel: on SM80 and SM90 at TP 2, 4 or 8 where the GPUs have
+    peer access (`tp_peer_collectives`).
     Collective decisions follow from it, so it holds on every rank or none."""
     if vllm_config.parallel_config.tensor_parallel_size not in (2, 4, 8) or not (
         current_platform.is_device_capability(80)
         or current_platform.is_device_capability(90)
     ):
         return False
-    comm = cast("CudaCommunicator", get_tp_group().device_communicator).ca_comm
-    return comm is not None and not comm.disabled and comm.fully_connected
+    from . import tp_peer_collectives
+
+    return tp_peer_collectives(get_tp_group())
 
 
 def column_gathers_ready() -> bool:

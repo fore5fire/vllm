@@ -49,7 +49,9 @@ import torch
 
 from vllm.platforms import current_platform
 
-TP = 8
+# DSV41_AMPERE_TEST_TP runs the checks on 2 or 4 GPUs (e.g. two NVLink pairs
+# bridged by PCIe, with VLLM_DSV41_AMPERE_PCIE_PEERS=1).
+TP = int(os.environ.get("DSV41_AMPERE_TEST_TP", "8"))
 HIDDEN = 5120
 TOPK = 512
 LATE_CYCLES = 20_000

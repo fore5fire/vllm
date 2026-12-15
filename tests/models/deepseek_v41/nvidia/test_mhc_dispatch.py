@@ -146,6 +146,46 @@ def test_supports_ampere_all_reduce(monkeypatch, value, tp, custom, expected):
     assert mhc.supports_ampere_all_reduce(config) == expected
 
 
+@pytest.mark.parametrize("p2p", [True, False])
+def test_supports_ampere_all_reduce_over_pcie(monkeypatch, p2p):
+    """With VLLM_DSV41_AMPERE_PCIE_PEERS, GPUs that vLLM's custom all-reduce
+    turned off for (not all NVLink-connected) take the two-shot kernel when
+    every rank has P2P access."""
+    from vllm.distributed.device_communicators import custom_all_reduce
+    from vllm.models.deepseek_v41.nvidia.specialized_decode import ampere
+
+    monkeypatch.setenv("VLLM_DSV41_AMPERE_PCIE_PEERS", "1")
+    monkeypatch.setattr(ampere, "_pcie_peers", None)
+    monkeypatch.setattr(custom_all_reduce, "_can_p2p", lambda rank, world: p2p)
+    # The agreement over the group: one rank here.
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda t, op, group: None)
+    monkeypatch.setattr(
+        mhc,
+        "current_platform",
+        SimpleNamespace(is_device_capability=lambda c: c == 80),
+    )
+    comm = SimpleNamespace(
+        ca_comm=SimpleNamespace(disabled=True, fully_connected=False)
+    )
+    monkeypatch.setattr(
+        mhc,
+        "get_tp_group",
+        lambda: SimpleNamespace(
+            device_communicator=comm, world_size=4, rank_in_group=0, cpu_group=None
+        ),
+    )
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=4, enable_expert_parallel=False
+        ),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(hidden_size=5120)),
+    )
+    assert mhc.supports_ampere_all_reduce(config) == p2p
+    monkeypatch.delenv("VLLM_DSV41_AMPERE_PCIE_PEERS")
+    monkeypatch.setattr(ampere, "_pcie_peers", None)
+    assert not mhc.supports_ampere_all_reduce(config)
+
+
 @pytest.mark.parametrize("over", [False, True])
 def test_sm80_boundary_all_reduce(capability, monkeypatch, over):
     """SM80 boundaries that take the all-reduce fuse the two-shot kernel with

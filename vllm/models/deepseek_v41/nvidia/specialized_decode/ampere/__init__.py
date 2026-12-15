@@ -42,11 +42,19 @@ a table helper, so that shared DeepSeek-V4.1 code can ask for the Ampere path
 without importing CuTe DSL.
 """
 
+from typing import TYPE_CHECKING, cast
+
 import torch
 import torch.nn as nn
 
 from vllm.config import VllmConfig
 from vllm.platforms import current_platform
+
+if TYPE_CHECKING:
+    from vllm.distributed.device_communicators.cuda_communicator import (
+        CudaCommunicator,
+    )
+    from vllm.distributed.parallel_state import GroupCoordinator
 
 # Compute capability of the GPUs this package targets: A100 and A800 (SM80).
 # Their 164 KB of shared memory per SM sizes the attention kernel's tiles;
@@ -60,6 +68,50 @@ def is_ampere() -> bool:
         return False
     capability = current_platform.get_device_capability()
     return capability is not None and capability.to_int() == AMPERE_CAPABILITY
+
+
+# Whether every rank of the TP group has P2P access to every other, once
+# asked (VLLM_DSV41_AMPERE_PCIE_PEERS).
+_pcie_peers: bool | None = None
+
+
+def tp_peer_collectives(group: "GroupCoordinator") -> bool:
+    """Whether the TP group's GPUs can run the peer-mapped collectives
+    (`all_reduce.py`, `all_gather.py`): where vLLM's custom all-reduce runs on
+    fully NVLink-connected GPUs, or, with `VLLM_DSV41_AMPERE_PCIE_PEERS=1`,
+    where every rank has P2P access to every other over any link.
+
+    vLLM's custom all-reduce turns itself off on more than two GPUs that are
+    not all NVLink-connected, for speed: its one-shot reads would cross PCIe.
+    The Lamport kernels only store to peers and poll their own memory, so
+    they stay correct over PCIe P2P; whether they beat NCCL there is a
+    measurement. Collective over the TP group the first time the opt-in
+    is consulted."""
+    global _pcie_peers
+    import vllm.envs as envs
+
+    comm = cast("CudaCommunicator", group.device_communicator).ca_comm
+    if comm is not None and not comm.disabled and comm.fully_connected:
+        return True
+    if not envs.VLLM_DSV41_AMPERE_PCIE_PEERS or group.world_size < 2:
+        return False
+    if _pcie_peers is None:
+        from vllm.distributed.device_communicators.custom_all_reduce import (
+            _can_p2p,
+        )
+
+        local = torch.tensor([int(_can_p2p(group.rank_in_group, group.world_size))])
+        torch.distributed.all_reduce(
+            local, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group
+        )
+        _pcie_peers = bool(local.item())
+        from vllm.logger import init_logger
+
+        init_logger(__name__).info(
+            "DSV4.1 SM80: peer-mapped collectives over PCIe P2P %s.",
+            "enabled" if _pcie_peers else "unavailable (some ranks lack P2P access)",
+        )
+    return _pcie_peers
 
 
 def indexer_uses_fp4(vllm_config: VllmConfig) -> bool:

@@ -376,8 +376,7 @@ def supports_ampere_all_reduce(vllm_config: VllmConfig) -> bool:
     """Whether the SM80 mHC boundaries take the TP all-reduce with their own
     kernel (`AmpereAllReduce`, a two-shot all-reduce that stores through
     peer mappings): on SM80, which has no NVLink multicast, at TP 2, 4 or 8
-    where vLLM's custom all-reduce runs, so the GPUs are fully connected
-    with peer access."""
+    where the GPUs have peer access (`tp_peer_collectives`)."""
     parallel = vllm_config.parallel_config
     config = vllm_config.model_config.hf_config
     tp_size = parallel.tensor_parallel_size
@@ -388,8 +387,9 @@ def supports_ampere_all_reduce(vllm_config: VllmConfig) -> bool:
         or config.hidden_size % (8 * tp_size)
     ):
         return False
-    comm = cast("CudaCommunicator", get_tp_group().device_communicator).ca_comm
-    return comm is not None and not comm.disabled and comm.fully_connected
+    from ..specialized_decode.ampere import tp_peer_collectives
+
+    return tp_peer_collectives(get_tp_group())
 
 
 def init_ampere_all_reduce(vllm_config: VllmConfig) -> None:

@@ -232,6 +232,7 @@ if TYPE_CHECKING:
     VLLM_USE_FUSED_MOE_GROUPED_TOPK: bool = True
     VLLM_MOE_SKIP_PADDING: bool = True
     VLLM_DSV41_EXPERT_COUNTS: str = ""
+    VLLM_DSV41_AMPERE_PCIE_PEERS: bool = False
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_HYBRID_EP_MOE: bool = False
@@ -1816,6 +1817,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # planner `python -m vllm.models.deepseek_v41.amd.expert_placement_plan`.
     # Empty: nothing is counted.
     "VLLM_DSV41_EXPERT_COUNTS": lambda: os.getenv("VLLM_DSV41_EXPERT_COUNTS", ""),
+    # DeepSeek-V4.1 on SM80: let the mHC boundaries' Lamport all-reduce and the
+    # side-by-side all-gathers run on a TP group whose GPUs all have P2P access
+    # but are not all NVLink-connected (e.g. two NVLink pairs bridged by PCIe),
+    # where vLLM's custom all-reduce turns itself off and NCCL takes over.
+    "VLLM_DSV41_AMPERE_PCIE_PEERS": lambda: bool(
+        int(os.getenv("VLLM_DSV41_AMPERE_PCIE_PEERS", "0"))
+    ),
     # Step5 SP dense/shared MLPs: opt into TP-sharded weights with AG/RS
     # instead of replicated weights and local-token computation.
     "VLLM_STEP5_SHARD_SP_SHARED_EXPERT": lambda: bool(
