@@ -167,8 +167,15 @@ class Exl3MoEMethod(FusedMoEMethodBase):
         )
         from vllm.model_executor.models.utils import extract_layer_index
 
+        # The bytes of an expert at the mean width over the ranks (fractional
+        # blocks): ranks with an extra block offload the difference.
+        mean_inter = moe.intermediate_size / parallel.tp_size
+        mean_bytes = round(expert_bytes * mean_inter / self.inter)
         host_experts = plan_host_experts(
-            extract_layer_index(layer.layer_name), num_experts, expert_bytes
+            extract_layer_index(layer.layer_name),
+            num_experts,
+            expert_bytes,
+            mean_expert_bytes=None if mean_bytes == expert_bytes else mean_bytes,
         )
         layout = BankLayout(host_experts, num_experts)
         self._layout = layout

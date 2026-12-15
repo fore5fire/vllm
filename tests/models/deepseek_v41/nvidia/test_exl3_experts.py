@@ -82,7 +82,7 @@ def load_rank(
     layer.layer_name = "model.layers.3.ffn.experts"
     layer.swiglu_limit = LIMIT
     plan = exl3.plan_host_experts
-    exl3.plan_host_experts = lambda *a: list(host_experts)
+    exl3.plan_host_experts = lambda *a, **k: list(host_experts)
     try:
         with torch.device("cuda"):
             method.create_weights(layer, num, hidden, inter // tp_size, torch.bfloat16)

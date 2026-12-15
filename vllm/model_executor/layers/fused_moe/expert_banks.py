@@ -430,11 +430,21 @@ def moe_layer_indices() -> tuple[int, ...]:
 
 
 def plan_host_experts(
-    layer_index: int, num_experts: int, expert_bytes: int
+    layer_index: int,
+    num_experts: int,
+    expert_bytes: int,
+    mean_expert_bytes: int | None = None,
 ) -> list[int]:
     """Routed experts of decoder layer `layer_index` that `moe_expert_offload_gb`
     (GiB of experts per GPU) places in host memory, ranked by
-    `moe_expert_rankings`; empty when not configured and for draft layers."""
+    `moe_expert_rankings`; empty when not configured and for draft layers.
+
+    `mean_expert_bytes`: where TP ranks hold experts of different sizes
+    (uneven slices), the bytes of an expert averaged over the ranks. The
+    budget is then the average over the ranks, and each rank also moves its
+    excess over the average to the host, so that every rank keeps the same
+    GPU memory for experts (and the KV pool, sized by the fullest GPU, wastes
+    none)."""
     from vllm.config import get_current_vllm_config_or_none
 
     vllm_config = get_current_vllm_config_or_none()
@@ -446,7 +456,11 @@ def plan_host_experts(
     moe_layers = moe_layer_indices()
     if layer_index not in moe_layers:
         return []
-    num_host = int(uva.moe_expert_offload_gb * (1 << 30)) // expert_bytes
+    budget = int(uva.moe_expert_offload_gb * (1 << 30))
+    if mean_expert_bytes is not None:
+        excess = expert_bytes - mean_expert_bytes
+        budget += excess * num_experts * len(moe_layers)
+    num_host = max(0, budget) // expert_bytes
     decode = uva.moe_expert_rank_decode
     if decode is None:
         # Staged prefill steps read the host experts once per layer: only

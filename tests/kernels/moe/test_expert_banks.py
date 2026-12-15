@@ -643,3 +643,27 @@ def test_two_banks_384_experts_with_padding_rows(num_tokens):
     torch.accelerator.synchronize()
     ref, out = ref[real.to(device)].float(), out[real.to(device)].float()
     assert (out - ref).norm() / ref.norm() < 2e-3
+
+
+def test_uneven_ranks_keep_equal_gpu_bytes(monkeypatch):
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.config.offload import OffloadConfig, UVAOffloadConfig
+
+    monkeypatch.setattr(expert_banks, "moe_layer_indices", lambda: (0, 1))
+    config = VllmConfig(offload_config=OffloadConfig(uva=UVAOffloadConfig(
+        moe_expert_offload_gb=8 / 1024, moe_expert_min_gpu=1)))  # fmt: skip
+    mib = 1 << 20
+    gpu_bytes = []
+    # Ranks with 5 and 4 blocks of 1 MiB per expert, mean 4.5 MiB.
+    for size in (5 * mib, 4 * mib):
+        expert_banks._host_expert_plan.cache_clear()
+        with set_current_vllm_config(config):
+            host = sum(
+                len(expert_banks.plan_host_experts(layer, 8, size, 9 * mib // 2))
+                for layer in (0, 1)
+            )
+        gpu_bytes.append((16 - host) * size)
+    expert_banks._host_expert_plan.cache_clear()
+    # 16 experts x 4.5 MiB = 72 MiB, minus 8 MiB: 64 MiB of experts on either.
+    assert abs(gpu_bytes[0] - gpu_bytes[1]) <= 5 * mib
+    assert abs(gpu_bytes[1] - 64 * mib) <= 5 * mib
