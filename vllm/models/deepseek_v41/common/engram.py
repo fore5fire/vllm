@@ -96,9 +96,14 @@ class _DiskEngramRows:
     """
 
     _pool: "ThreadPoolExecutor | None" = None
-    _POOL_THREADS = 16
-    # Below this many rows a serial gather beats the thread hand-off.
-    _PARALLEL_MIN_ROWS = 256
+    # Rows not in the page cache are random reads: throughput follows the
+    # number in flight (NVMe queue depth), so many threads, each reading at
+    # least _ROWS_PER_TASK rows. Measured on DeepSeek-V4.1's int4 tables at
+    # one TP4 rank, cold rows: 49K rows 160-190 ms with 16 threads, 46 ms
+    # with 64; 288 rows (a decode step) 2.0 ms serial, 1.9 ms in tasks of 8.
+    _POOL_THREADS = 64
+    _ROWS_PER_TASK = 8
+    _PARALLEL_MIN_ROWS = 16
 
     def __init__(
         self,
@@ -203,7 +208,8 @@ class _DiskEngramRows:
             cls._pool = ThreadPoolExecutor(
                 max_workers=cls._POOL_THREADS, thread_name_prefix="engram-disk"
             )
-        step = -(-count // cls._POOL_THREADS)
+        tasks = min(cls._POOL_THREADS, -(-count // cls._ROWS_PER_TASK))
+        step = -(-count // tasks)
         # The outputs are larger than `count`, so clamp every chunk to it.
         futures = [
             cls._pool.submit(
