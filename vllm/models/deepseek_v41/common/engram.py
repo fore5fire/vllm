@@ -107,7 +107,10 @@ class _DiskEngramRows:
         min_rows: int,
         row_bytes: int,
         scale_dim: int,
+        fp16_scales: bool = False,
     ) -> None:
+        """`scale_dim` scales per row: E8M0 bytes, or fp16 with
+        `fp16_scales` (int4 rows), read as their raw bytes."""
         import json
         import struct
 
@@ -132,9 +135,14 @@ class _DiskEngramRows:
             ) from exc
         self._maps: list[mmap.mmap] = []
         views = []
-        for suffix, width, dtypes in (
-            (".weight", row_bytes, ("U8", "F8_E4M3")),
-            (".scale", scale_dim, ("F8_E8M0", "U8")),
+        scale_spec = (
+            (".scale", scale_dim, ("F16",), 2)
+            if fp16_scales
+            else (".scale", scale_dim, ("F8_E8M0", "U8"), 1)
+        )
+        for suffix, width, dtypes, element_bytes in (
+            (".weight", row_bytes, ("U8", "F8_E4M3"), 1),
+            scale_spec,
         ):
             name = base + suffix
             file_name = weight_map.get(name)
@@ -155,7 +163,7 @@ class _DiskEngramRows:
                 meta["dtype"] not in dtypes
                 or cols != width
                 or rows < min_rows
-                or end - begin != rows * cols
+                or end - begin != rows * cols * element_bytes
             ):
                 raise ValueError(
                     f"Engram disk offload: {name} is {meta['dtype']}{meta['shape']}, "
@@ -174,9 +182,9 @@ class _DiskEngramRows:
                 np.frombuffer(
                     mapping,
                     dtype=np.uint8,
-                    count=rows * cols,
+                    count=rows * cols * element_bytes,
                     offset=8 + header_len + begin,
-                ).reshape(rows, cols)
+                ).reshape(rows, cols * element_bytes)
             )
         self.weight, self.scale = views
         self.num_rows = min(self.weight.shape[0], self.scale.shape[0])
@@ -350,6 +358,27 @@ def compute_hash_multipliers(
     return torch.stack(rows)
 
 
+def _quantization_config(config) -> dict:
+    """The checkpoint's quantization_config: on `config`, or on the model's
+    top-level config when `config` is its text config."""
+    quant = getattr(config, "quantization_config", None)
+    if quant is None:
+        try:
+            quant = getattr(
+                get_current_vllm_config().model_config.hf_config,
+                "quantization_config",
+                None,
+            )
+        except Exception:
+            quant = None
+    return dict(quant or {})
+
+
+def engram_scale_bytes(dim: int, block_size: int, int4: bool) -> int:
+    """Bytes of one row's block scales: E8M0, or fp16 for int4 rows."""
+    return dim // block_size * (2 if int4 else 1)
+
+
 class EngramLayout:
     """Bucket layout of the n-gram hash tables.
 
@@ -369,21 +398,30 @@ class EngramLayout:
         self.pad_token_id: int = config.engram_pad_token_id
         assert len(self.layer_ids) == len(self.num_embeddings)
 
-        quant = getattr(config, "quantization_config", None) or {}
+        quant = _quantization_config(config)
         embed_quant = quant.get("engram_embed_quant", "fp8")
         if embed_quant not in ("fp8", "mxfp4"):
             raise ValueError(f"Unsupported engram_embed_quant {embed_quant!r}")
+        # int4_fp16s32: rows of signed int4 values (nibble = q + 8, even column
+        # in the low nibble) with an fp16 scale per 32, as re-encoded from the
+        # FP8 tables by the EXL3 DeepSeek-V4.1 checkpoints.
+        embed_format = quant.get("engram_embed_format")
+        if embed_format not in (None, "int4_fp16s32"):
+            raise ValueError(f"Unsupported engram_embed_format {embed_format!r}")
+        self.int4 = embed_format == "int4_fp16s32"
         for key, expected in (
             ("engram_embed_block_size", 32),
-            ("engram_embed_scale_dtype", "ue8m0"),
+            ("engram_embed_scale_dtype", "fp16" if self.int4 else "ue8m0"),
         ):
             if quant.get(key, expected) != expected:
                 raise ValueError(f"{key} must be {expected!r}")
         embed_layers = quant.get("engram_embed_layers", self.layer_ids)
         if set(embed_layers) != set(self.layer_ids):
             raise ValueError("engram_embed_layers must match engram_layer_ids")
-        self.packed_fp4 = embed_quant == "mxfp4"
-        self.row_bytes = self.head_dim // 2 if self.packed_fp4 else self.head_dim
+        self.packed_fp4 = embed_quant == "mxfp4" and not self.int4
+        packed = self.packed_fp4 or self.int4
+        self.row_bytes = self.head_dim // 2 if packed else self.head_dim
+        self.scale_bytes = engram_scale_bytes(self.head_dim, 32, self.int4)
 
         primes = []
         seen: set[int] = set()
@@ -659,7 +697,10 @@ def _engram_head_shard_weight_loader(
     """Load this rank's complete head buckets. ue8m0 scales arrive as
     float8_e8m0fnu; keep the raw bytes (the param stores uint8)."""
     part_rows = param.shape[0]
-    if loaded_weight.dtype == torch.float8_e8m0fnu:
+    if loaded_weight.dtype == torch.float8_e8m0fnu or (
+        loaded_weight.dtype == torch.float16 and param.dtype == torch.uint8
+    ):
+        # Kept as raw bytes: E8M0 codes, or the fp16 scales of int4 rows.
         loaded_weight = loaded_weight.view(torch.uint8)
     shard = loaded_weight.narrow(0, param.engram_vocab_start, part_rows)
     assert shard.shape == param.shape, (
@@ -725,6 +766,7 @@ def _engram_lookup_kernel(
     WORD: tl.constexpr = tl.uint8,
     PACKED_FP4: tl.constexpr = False,
     SOFTWARE_FP8: tl.constexpr = False,
+    INT4: tl.constexpr = False,
 ):
     """Gather FP8 or MXFP4 rows as dequantized BF16, or FP8 rows as packed
     values/scales (copied WORD at a time).
@@ -758,13 +800,15 @@ def _engram_lookup_kernel(
             owned &= (index >= vocab_start) & (index < vocab_end)
             local = index - vocab_start
         local = tl.where(owned, local, 0)
-        ROW_BYTES: tl.constexpr = DIM // 2 if PACKED_FP4 else DIM
+        ROW_BYTES: tl.constexpr = DIM // 2 if PACKED_FP4 or INT4 else DIM
+        # Bytes of a row's scales: E8M0, or fp16 for int4 rows.
+        SCALE_BYTES: tl.constexpr = DIM // QUANT_BLOCK * (2 if INT4 else 1)
         if PEER_ROWS:
             # `weight` holds each rank's buffer: PEER_ROWS rows, then scales.
             owner = local // PEER_ROWS
             peer = tl.load(weight + owner, mask=owned, other=0)
             local -= owner * PEER_ROWS
-            if PACKED_FP4 or SOFTWARE_FP8:
+            if PACKED_FP4 or SOFTWARE_FP8 or INT4:
                 row_weight = peer.to(tl.pointer_type(tl.uint8))
             else:
                 row_weight = peer.to(tl.pointer_type(tl.float8e4nv))
@@ -772,7 +816,7 @@ def _engram_lookup_kernel(
         else:
             row_weight, row_scales = weight, scales
         row_weight += local * ROW_BYTES
-        row_scales += local * (DIM // QUANT_BLOCK)
+        row_scales += local * SCALE_BYTES
         if PACKED:
             # Copy values and scales WORD at a time: one memory request a word.
             word_bytes: tl.constexpr = WORD.primitive_bitwidth // 8
@@ -799,6 +843,25 @@ def _engram_lookup_kernel(
             out_row += DIM // word_bytes
             tl.store(
                 out_row[:, None] + scale_words[None, :], scale, mask=valid[:, None]
+            )
+        elif INT4:
+            # Even column in the low nibble; value = (nibble - 8) * fp16 scale.
+            byte = tl.load(
+                row_weight[:, None] + (cols // 2)[None, :],
+                mask=owned[:, None],
+                other=0,
+            ).to(tl.int32)
+            nib = tl.where(cols[None, :] % 2 == 0, byte & 0xF, (byte >> 4) & 0xF)
+            scale = tl.load(
+                row_scales.to(tl.pointer_type(tl.float16))[:, None]
+                + scale_cols[None, :],
+                mask=owned[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            tl.store(
+                out + dst[:, None] * DIM + cols[None, :],
+                ((nib - 8).to(tl.float32) * scale).to(tl.bfloat16),
+                mask=valid[:, None],
             )
         else:
             if PACKED_FP4:
@@ -1111,9 +1174,9 @@ def can_share_engram_tables(layout: EngramLayout, block_size: int = 32) -> bool:
             "storing the offloaded tables per rank instead of sharing them."
         )
         return False
-    num_bytes = sum(layout.num_embeddings) * (
-        layout.row_bytes + layout.head_dim // block_size
-    )
+    if layout.int4:
+        return False
+    num_bytes = sum(layout.num_embeddings) * (layout.row_bytes + layout.scale_bytes)
     group = get_engram_dp_group()
     assert group is not None
     # Only the leader allocates, so every replica follows its check. /dev/shm
@@ -1192,13 +1255,19 @@ class ParallelEngramEmbedding(nn.Module):
         use_thp: bool = False,
         packed_fp4: bool = False,
         disk_source: tuple[str, str] | None = None,
+        int4: bool = False,
     ) -> None:
         super().__init__()
         assert head_sizes and all(size > 0 for size in head_sizes)
         assert sum(head_sizes) <= num_embeddings
-        assert not packed_fp4 or dim % 2 == 0
+        assert not (packed_fp4 or int4) or dim % 2 == 0
+        assert not (packed_fp4 and int4)
         self.packed_fp4 = packed_fp4
-        self.row_bytes = dim // 2 if packed_fp4 else dim
+        self.int4 = int4
+        self.row_bytes = dim // 2 if packed_fp4 or int4 else dim
+        self.scale_bytes = engram_scale_bytes(dim, block_size, int4)
+        if int4 and dp_shared_memory:
+            raise ValueError("int4 Engram tables do not support dp_shared_memory")
         self.cpu_offload = cpu_offload
         self.dp_shared_memory = dp_shared_memory
         self.use_thp = use_thp
@@ -1307,13 +1376,14 @@ class ParallelEngramEmbedding(nn.Module):
                 self.part_num_embeddings,
                 dim,
                 self.part_num_embeddings
-                * (self.row_bytes + dim // block_size)
+                * (self.row_bytes + self.scale_bytes)
                 / 1024**3,
             )
         elif cpu_offload and not self.weight.is_meta:
             # Constant dummy values avoid randomizing huge CPU lookup tables.
             set_weight_attrs(self.weight, {"dummy_weight_value": 1.0})
-            # The ue8m0 encoding of scale 1.0 is exponent byte 127.
+            # The ue8m0 encoding of scale 1.0 is exponent byte 127 (for the
+            # fp16 scales of int4 rows, 127 in both bytes is a small normal).
             set_weight_attrs(self.weight_scale_inv, {"dummy_weight_value": 127})
             logger.info(
                 "Engram table offloaded to pinned host memory: %d rows x %d, "
@@ -1321,7 +1391,7 @@ class ParallelEngramEmbedding(nn.Module):
                 self.part_num_embeddings,
                 dim,
                 self.part_num_embeddings
-                * (self.row_bytes + dim // block_size)
+                * (self.row_bytes + self.scale_bytes)
                 / 1024**3,
                 "per rank"
                 if self._shared_memory is None
@@ -1339,8 +1409,11 @@ class ParallelEngramEmbedding(nn.Module):
         return self.tp_size * self.dp_size, engram_head_shard_rank()
 
     def _allocate_weights(self) -> tuple[torch.Tensor, torch.Tensor]:
-        scale_dim = self.dim // self.block_size
-        weight_dtype = torch.uint8 if self.packed_fp4 else torch.float8_e4m3fn
+        # Scales are stored as raw bytes (uint8), weights packed as uint8.
+        scale_dim = self.scale_bytes
+        weight_dtype = (
+            torch.uint8 if self.packed_fp4 or self.int4 else torch.float8_e4m3fn
+        )
         if self._disk_source is not None:
             # No table is allocated; the checkpoint loader skips these tensors.
             self._weight_loader = _skip_disk_engram_weight
@@ -1404,22 +1477,14 @@ class ParallelEngramEmbedding(nn.Module):
                     packed[:weight_bytes].view(weight_dtype).view(-1, self.row_bytes),
                     packed[weight_bytes:].view(-1, scale_dim),
                 )
-        # Model initialization may be inside a CUDA device context.
+        # Exact-size page-locked memory: torch's pinned allocator rounds a
+        # request up to a power of two, which for a table of tens of GiB is up
+        # to as much again.
+        from vllm.model_executor.layers.fused_moe.expert_banks import empty_pinned
+
         return (
-            torch.empty(
-                self.part_num_embeddings,
-                self.row_bytes,
-                dtype=weight_dtype,
-                device="cpu",
-                pin_memory=True,
-            ),
-            torch.empty(
-                self.part_num_embeddings,
-                scale_dim,
-                dtype=torch.uint8,
-                device="cpu",
-                pin_memory=True,
-            ),
+            empty_pinned((self.part_num_embeddings, self.row_bytes), weight_dtype),
+            empty_pinned((self.part_num_embeddings, scale_dim), torch.uint8),
         )
 
     def process_weights_after_loading(self) -> None:
@@ -1480,6 +1545,7 @@ class ParallelEngramEmbedding(nn.Module):
                 self.vocab_end_idx,
                 self.row_bytes,
                 self.dim // self.block_size,
+                fp16_scales=self.int4,
             )
         return self._disk
 
@@ -1538,8 +1604,10 @@ class ParallelEngramEmbedding(nn.Module):
         capacity = max(count, self._disk_capacity)
         if buffers is not None:
             torch.accelerator.synchronize()
-        scale_dim = self.dim // self.block_size
-        weight_dtype = torch.uint8 if self.packed_fp4 else torch.float8_e4m3fn
+        scale_dim = self.scale_bytes
+        weight_dtype = (
+            torch.uint8 if self.packed_fp4 or self.int4 else torch.float8_e4m3fn
+        )
         self._disk_buffers = {
             "capacity": capacity,
             "host_weight": torch.empty(
@@ -1563,8 +1631,10 @@ class ParallelEngramEmbedding(nn.Module):
 
         `background` limits the grid to leave SMs for concurrent work.
         """
-        if self.packed_fp4 and out.dtype == torch.uint8:
-            raise ValueError("MXFP4 Engram tables do not support packed FP8 output")
+        if (self.packed_fp4 or self.int4) and out.dtype == torch.uint8:
+            raise ValueError(
+                "MXFP4 and int4 Engram tables do not support packed FP8 output"
+            )
         rows = indices.shape[0] * self.part_n_hash_cols
         if not rows:
             return
@@ -1605,7 +1675,9 @@ class ParallelEngramEmbedding(nn.Module):
         )
         grid = min(triton.cdiv(rows, block_r), max_grid)
         software_fp8 = (
-            not self.packed_fp4 and not current_platform.has_device_capability(89)
+            not self.packed_fp4
+            and not self.int4
+            and not current_platform.has_device_capability(89)
         )
         if software_fp8 and not self.peer_rows:
             weight = weight.view(torch.uint8)
@@ -1632,6 +1704,7 @@ class ParallelEngramEmbedding(nn.Module):
             OUT_STRIDE=out.stride(0),
             PEER_ROWS=self.peer_rows,
             PACKED_FP4=self.packed_fp4,
+            INT4=self.int4,
             SOFTWARE_FP8=software_fp8,
             WORD=tl.uint64 if wide else tl.uint8,
             num_warps=8 if block_r == 128 else 4,
@@ -1916,7 +1989,10 @@ class EngramBatch:
         table = layers[0].embed_tokens
         if (
             table.dp_size == 1
-            or any(layer.embed_tokens.packed_fp4 for layer in layers)
+            or any(
+                layer.embed_tokens.packed_fp4 or layer.embed_tokens.int4
+                for layer in layers
+            )
             or table.tp_size > 1
             or table.dim % 128
             or get_current_vllm_config().lora_config is not None
@@ -2085,6 +2161,7 @@ class Engram(nn.Module):
             use_thp=engram_config.use_thp,
             packed_fp4=layout.packed_fp4,
             disk_source=disk_source,
+            int4=layout.int4,
         )
 
     def _init_staging(self, max_tokens: int, head_dim: int) -> None:

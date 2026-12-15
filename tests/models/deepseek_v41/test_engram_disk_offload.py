@@ -125,3 +125,29 @@ def test_fp8_table_layout(tmp_path, indexed):
 def test_missing_checkpoint_files(tmp_path):
     with pytest.raises(ValueError, match="Engram disk offload"):
         _DiskEngramRows(str(tmp_path), BASE, ROWS, ROW_BYTES, SCALE_DIM)
+
+
+def test_int4_table_layout(tmp_path):
+    """int4 rows (EXL3 checkpoints): 128 bytes of nibbles and eight fp16
+    scales per 256-value row, gathered as raw bytes."""
+    rows, dim = 2000, 256
+    rng = np.random.default_rng(2)
+    weight = rng.integers(0, 256, (rows, dim // 2), dtype=np.uint8)
+    scale = rng.random((rows, dim // 32)).astype(np.float16)
+    base = "layers.1.engram.embed"
+    names = (f"{base}.weight", f"{base}.scale")
+    _write_shard(
+        tmp_path / "model.safetensors",
+        {names[0]: ("U8", weight), names[1]: ("F16", scale)},
+    )
+    reader = _DiskEngramRows(str(tmp_path), base, rows, dim // 2, dim // 32,
+                             fp16_scales=True)  # fmt: skip
+    ids = np.array([5, 1999, 0, 700], dtype=np.int64)
+    out_w = np.zeros((6, dim // 2), np.uint8)
+    out_s = np.zeros((6, dim // 32 * 2), np.uint8)
+    reader.gather(ids, out_w, out_s)
+    assert (out_w[:4] == weight[ids]).all()
+    assert (out_s[:4].view(np.float16) == scale[ids]).all()
+    # E8M0 scales where fp16 ones are expected, and the other way round.
+    with pytest.raises(ValueError, match="Engram disk offload"):
+        _DiskEngramRows(str(tmp_path), base, rows, dim // 2, dim // 32)
