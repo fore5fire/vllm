@@ -41,6 +41,7 @@ from typing import TYPE_CHECKING, Any
 import regex as re
 import torch
 
+import vllm.envs as envs
 from vllm.config import get_current_vllm_config
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.expert_banks import (
@@ -405,6 +406,31 @@ class Exl3MoEMethod(FusedMoEMethodBase):
         return out
 
 
+_bank_stream: torch.cuda.Stream | None = None
+
+
+def _run_banks(banks, routings, gemm) -> None:
+    """`gemm(bank, routing, scratch)` for every bank. With a host bank, its
+    GEMM runs on a stream of its own next to the GPU bank's: the host bank is
+    bound by interconnect reads and leaves the SMs mostly idle, so the GPU
+    bank's compute hides under it. The two launches write disjoint rows and
+    use the kernel's two scratch sets."""
+    global _bank_stream
+    if len(banks) == 1 or not envs.VLLM_EXL3_OVERLAP_BANKS:
+        for bank, routing in zip(banks, routings):
+            gemm(bank, routing, 0)
+        return
+    assert len(banks) == 2
+    if _bank_stream is None:
+        _bank_stream = torch.cuda.Stream()
+    cur = torch.cuda.current_stream()
+    _bank_stream.wait_stream(cur)
+    with torch.cuda.stream(_bank_stream):
+        gemm(banks[1], routings[1], 1)
+    gemm(banks[0], routings[0], 0)
+    cur.wait_stream(_bank_stream)
+
+
 def exl3_moe_banks(
     x: torch.Tensor,
     banks: list[ExpertBank],
@@ -446,22 +472,22 @@ def exl3_moe_banks(
     xh = torch.empty((2 * slots, hidden), **f16)
     C.moe_had_in(x.contiguous(), suh13, ids, xh)
     gu = torch.empty((slots, 2 * inter), **f16)
-    for bank, (sorted_ids, expert_ids, num_post) in zip(banks, routings):
-        ops.exl3_moe_gemm(
-            xh, gu, bank["w13"], suh13, bank["svh13"], sorted_ids, expert_ids,
-            num_post, block, top_k, tokens, 2 * inter, hidden, codebook=codebook,
-            shard_end=inter, a_is_transformed=True,
-        )  # fmt: skip
+
+    def gemm1(bank, routing, scratch):
+        C.moe_gemm(xh, bank["w13"], gu, bank["svh13"], *routing, block, inter,
+                   codebook, scratch=scratch)  # fmt: skip
+
+    _run_banks(banks, routings, gemm1)
     act = torch.empty((slots, inter), **f16)
     xd = torch.empty((slots, inter), **f16)
     C.moe_glu_had_in(gu, suh2, ids, act, xd, swiglu_limit)
     yd = xh[:slots]  # the gate slab is dead after the first GEMMs
-    for bank, (sorted_ids, expert_ids, num_post) in zip(banks, routings):
-        ops.exl3_moe_gemm(
-            xd, yd, bank["w2"], suh2, bank["svh2"], sorted_ids, expert_ids,
-            num_post, block, top_k, tokens, hidden, inter, codebook=codebook,
-            shard_end=0, a_is_transformed=True,
-        )  # fmt: skip
+
+    def gemm2(bank, routing, scratch):
+        C.moe_gemm(xd, bank["w2"], yd, bank["svh2"], *routing, block, 0, codebook,
+                   scratch=scratch)  # fmt: skip
+
+    _run_banks(banks, routings, gemm2)
     C.moe_combine(
         yd, topk_weights.to(torch.float32).contiguous(), ids, num_experts, out
     )

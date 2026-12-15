@@ -234,6 +234,7 @@ if TYPE_CHECKING:
     VLLM_DSV41_EXPERT_COUNTS: str = ""
     VLLM_DSV41_AMPERE_PCIE_PEERS: bool = False
     VLLM_EXPERT_BANKS_NUMA: str = ""
+    VLLM_EXL3_OVERLAP_BANKS: bool = True
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_HYBRID_EP_MOE: bool = False
@@ -1826,6 +1827,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # host-resident experts, comma-separated by rank (e.g. "0,0,1,1" puts
     # two GPUs' experts on each node); unset: the workers' own node.
     "VLLM_EXPERT_BANKS_NUMA": lambda: os.getenv("VLLM_EXPERT_BANKS_NUMA", ""),
+    # EXL3 routed experts: run the host bank's GEMMs on a second stream, next to
+    # the GPU bank's.
+    "VLLM_EXL3_OVERLAP_BANKS": lambda: os.getenv("VLLM_EXL3_OVERLAP_BANKS", "1") == "1",
     "VLLM_DSV41_AMPERE_PCIE_PEERS": lambda: bool(
         int(os.getenv("VLLM_DSV41_AMPERE_PCIE_PEERS", "0"))
     ),
