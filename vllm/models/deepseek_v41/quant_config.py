@@ -291,3 +291,70 @@ class DeepseekV4FP8Config(Fp8Config):
             # expert_dtype == "fp8": fall through to Fp8Config which
             # returns Fp8MoEMethod with block-wise float32 scales.
         return super().get_quant_method(layer, prefix)
+
+
+class DeepseekV41Exl3Config(DeepseekV4FP8Config):
+    """DeepSeek-V4.1 with EXL3 (trellis) routed experts: every non-routed
+    layer as `DeepseekV4FP8Config` from `non_routed_quantization`, the routed
+    experts (also the DSpark drafter's) with `Exl3MoEMethod`
+    (`nvidia/exl3.py`). CUDA only."""
+
+    exl3_config: dict
+
+    @classmethod
+    def get_name(cls) -> QuantizationMethods:
+        return "deepseek_v4_exl3"
+
+    @classmethod
+    def override_quantization_method(
+        cls, hf_quant_cfg, user_quant, hf_config=None
+    ) -> QuantizationMethods | None:
+        if not (
+            isinstance(hf_quant_cfg, dict)
+            and hf_quant_cfg.get("quant_method") in ("exl3", "deepseek_v4_exl3")
+        ):
+            return None
+        if (
+            getattr(hf_config, "model_type", None)
+            in (
+                "deepseek_v41",
+                "deepseek_v41_text",
+            )
+            or user_quant == "deepseek_v4_exl3"
+        ):
+            return "deepseek_v4_exl3"
+        return None
+
+    @classmethod
+    def from_config(cls, config: dict) -> DeepseekV41Exl3Config:
+        non_routed = dict(config.get("non_routed_quantization") or {})
+        if not non_routed:
+            raise ValueError(
+                "EXL3 DeepSeek-V4.1 checkpoints need "
+                "quantization_config.non_routed_quantization"
+            )
+        # The non-routed layers are DeepSeek's own FP8 format.
+        non_routed["quant_method"] = "fp8"
+        quant_config = cast("DeepseekV41Exl3Config", super().from_config(non_routed))
+        if config.get("bits", 3) != 3 or any(
+            bits != 3 for bits in (config.get("layer_bits") or {}).values()
+        ):
+            raise ValueError("EXL3 DeepSeek-V4.1 experts: only 3-bit is supported")
+        quant_config.exl3_config = dict(config)
+        return quant_config
+
+    @property
+    def expert_dtype(self) -> str:
+        # The FP8 linear scales are E8M0, as in the FP4-expert checkpoints.
+        return "fp4"
+
+    def get_quant_method(self, layer, prefix):
+        if isinstance(layer, RoutedExperts):
+            if not current_platform.is_cuda():
+                raise NotImplementedError("EXL3 routed experts need CUDA")
+            from .nvidia.exl3 import Exl3MoEMethod, exl3_expert_codebook
+
+            return Exl3MoEMethod(
+                layer.moe_config, exl3_expert_codebook(prefix, self.exl3_config)
+            )
+        return super().get_quant_method(layer, prefix)

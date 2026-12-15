@@ -1,0 +1,425 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""DeepSeek-V4.1 with EXL3 (trellis) routed experts on NVIDIA GPUs.
+
+Checkpoints whose `quantization_config.quant_method` is `exl3` keep every
+non-routed tensor in DeepSeek's FP8 / BF16 format
+(`quantization_config.non_routed_quantization`) and store each routed expert
+matrix (w1, w2, w3) as ExLlamaV3 tensors: `trellis` int16
+`[in / 16, out / 16, 16 K]`, `suh` fp16 `[in]`, `svh` fp16 `[out]` and a
+scalar marker naming the codebook (`mul1` for the decoder's experts, `mcg` for
+the DSpark drafter's). The weight is
+
+    W^T = diag(suh) H W_hat H diag(svh)
+
+with `W_hat` the trellis decode and `H` the normalised 128 x 128 Hadamard
+applied blockwise, so one expert computes
+`Had128(Had128(x * suh) @ W_hat) * svh`. The GEMMs run on the `exl3_moe`
+extension (an EXL3 build of Marlin's MoE template, from
+/root/dsv41/exl3-kernel; its `build/lib` and the repository must be on
+PYTHONPATH).
+
+Tensor parallelism: the Hadamard blocks make 128 the smallest unit the
+intermediate dimension can be cut at. DeepSeek-V4.1-Flash's 2304 is 18 blocks,
+which TP4 cannot split evenly, so each rank takes whole blocks: the first
+`18 % tp` ranks one more (5/5/4/4 at TP4, 9/9 at TP2). w1/w3 are sliced along
+their output, w2 along its input; the down projections' partial sums are
+reduced by the layer's all-reduce as usual. Every rank keeps all experts.
+
+Routed experts may be split between GPU and pinned host memory
+(`moe_expert_offload_gb`, expert_banks.py). A bank holds trellis words and
+`svh` of its experts; `suh` of all experts stays in GPU memory (0.3 GiB per
+GPU for the 40 layers at TP4), so the per-slot input transforms run once per
+layer and only the two GEMMs run per bank.
+"""
+
+from __future__ import annotations
+
+import functools
+from typing import TYPE_CHECKING, Any
+
+import regex as re
+import torch
+
+from vllm.config import get_current_vllm_config
+from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_moe.expert_banks import (
+    BankLayout,
+    ExpertBank,
+    empty_pinned,
+    expert_map_of,
+    host_bank_from_cpu,
+    plan_host_experts,
+)
+from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
+    FusedMoEMethodBase,
+)
+from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
+    moe_align_block_size,
+)
+from vllm.model_executor.utils import set_weight_attrs
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe import FusedMoEConfig
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
+    from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+        SharedExperts,
+    )
+
+logger = init_logger(__name__)
+
+# Codebook ids of the exl3_moe extension, by checkpoint marker name.
+CODEBOOKS = {"mcg": 1, "mul1": 2}
+# The Hadamard block of the EXL3 rotation, and the trellis tile edge.
+HAD_BLOCK = 128
+TILE = 16
+# Prefill steps run the experts this many tokens at a time: every (token,
+# expert) slot has its own transformed input row, 2 x 6 x 5120 fp16 per token
+# for gate and up (120 KiB), which a whole 8K-token step would hold at once.
+CHUNK_TOKENS = 2048
+# Out of `ExpertBank.tensors`: the stacked trellis of w1 | w3 and of w2, and
+# their output scales.
+BANK_TENSORS = ("w13", "w2", "svh13", "svh2")
+
+_EXPERTS_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.ffn\.experts(?:\.|$)")
+
+
+@functools.cache
+def _ops():
+    try:
+        import exl3_moe.ops as ops
+    except ImportError as e:
+        raise ImportError(
+            "EXL3 routed experts need the exl3_moe extension: put the kernel "
+            "repository and its build/lib on PYTHONPATH."
+        ) from e
+    return ops
+
+
+def intermediate_blocks(intermediate: int, tp_size: int, tp_rank: int) -> range:
+    """The 128-wide blocks of the intermediate dimension TP rank `tp_rank`
+    holds: whole blocks, the first `blocks % tp_size` ranks one more."""
+    if intermediate % HAD_BLOCK:
+        raise ValueError(
+            f"EXL3 experts need an intermediate size divisible by {HAD_BLOCK}, "
+            f"got {intermediate}"
+        )
+    blocks = intermediate // HAD_BLOCK
+    if blocks < tp_size:
+        raise ValueError(f"{blocks} Hadamard blocks cannot be split over TP={tp_size}")
+    base, extra = divmod(blocks, tp_size)
+    start = tp_rank * base + min(tp_rank, extra)
+    return range(start, start + base + (1 if tp_rank < extra else 0))
+
+
+class Exl3MoEMethod(FusedMoEMethodBase):
+    """EXL3 routed experts of one MoE layer (module docstring)."""
+
+    def __init__(self, moe: FusedMoEConfig, codebook: str):
+        super().__init__(moe)
+        if codebook not in CODEBOOKS:
+            raise ValueError(f"unknown EXL3 codebook {codebook!r}")
+        self.codebook = codebook
+        self.banks: list[ExpertBank] = []
+        self._layout: BankLayout | None = None
+        self._host: dict[str, torch.Tensor] = {}
+
+    # ------------------------------------------------------------------ weights
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        num_experts: int,
+        hidden_size: int,
+        intermediate_size_per_partition: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ):
+        moe = self.moe
+        parallel = moe.moe_parallel_config
+        if parallel.use_ep or num_experts != moe.num_experts:
+            raise ValueError("EXL3 routed experts do not support expert parallelism")
+        if moe.has_bias:
+            raise ValueError("EXL3 routed experts do not support expert bias")
+        if hidden_size % HAD_BLOCK:
+            raise ValueError(f"EXL3 experts need hidden % {HAD_BLOCK} == 0")
+        blocks = intermediate_blocks(
+            moe.intermediate_size, parallel.tp_size, parallel.tp_rank
+        )
+        self.inter = len(blocks) * HAD_BLOCK
+        self.inter_start = blocks.start * HAD_BLOCK
+        self.hidden = hidden_size
+        self.num_experts = num_experts
+        layer.exl3_inter = self.inter
+
+        h_tiles, i_tiles = hidden_size // TILE, self.inter // TILE
+        words = 3 * TILE  # K = 3: 48 int16 per 16 x 16 tile
+        shapes = {
+            "w13_trellis": ((h_tiles, 2 * i_tiles, words), torch.int16),
+            "w2_trellis": ((i_tiles, h_tiles, words), torch.int16),
+            "w13_svh": ((2 * self.inter,), torch.float16),
+            "w2_svh": ((hidden_size,), torch.float16),
+        }
+        expert_bytes = sum(
+            torch.Size(s).numel() * torch.empty((), dtype=d).element_size()
+            for s, d in shapes.values()
+        )
+        from vllm.model_executor.models.utils import extract_layer_index
+
+        host_experts = plan_host_experts(
+            extract_layer_index(layer.layer_name), num_experts, expert_bytes
+        )
+        layout = BankLayout(host_experts, num_experts)
+        self._layout = layout
+        device = torch.get_default_device()
+
+        for name, (shape, dtype) in shapes.items():
+            param = torch.nn.Parameter(
+                torch.zeros((layout.num_gpu, *shape), dtype=dtype, device=device),
+                requires_grad=False,
+            )
+            layer.register_parameter(name, param)
+            set_weight_attrs(param, {"weight_loader": self._loader(name)})
+            if layout.num_host:
+                # Loaded in place: the kernel reads the checkpoint layout.
+                host = empty_pinned((layout.num_host, *shape), dtype)
+                host.zero_()
+                self._host[name] = host
+        # Every expert's input scales stay on the GPU (module docstring).
+        for name, shape in (
+            ("w13_suh", (num_experts, 2, hidden_size)),
+            ("w2_suh", (num_experts, self.inter)),
+        ):
+            param = torch.nn.Parameter(
+                torch.zeros(shape, dtype=torch.float16, device=device),
+                requires_grad=False,
+            )
+            layer.register_parameter(name, param)
+            set_weight_attrs(param, {"weight_loader": self._loader(name)})
+        # The codebook markers: checked while loading, nothing to keep.
+        for w in ("w13", "w2"):
+            name = f"{w}_{self.codebook}"
+            param = torch.nn.Parameter(
+                torch.zeros(num_experts, dtype=torch.int32), requires_grad=False
+            )
+            layer.register_parameter(name, param)
+            set_weight_attrs(param, {"weight_loader": self._loader(name)})
+
+    def _loader(self, name: str):
+        """The weight loader of parameter `name`: places this rank's slice of
+        a checkpoint tensor of one expert matrix."""
+        kind = name.split("_", 1)[1]
+
+        def load(
+            param: torch.nn.Parameter,
+            loaded_weight: torch.Tensor,
+            weight_name: str,
+            shard_id: str,
+            expert_id: int,
+            return_success: bool = False,
+        ):
+            slab = {"w1": 0, "w3": 1, "w2": None}[shard_id]
+            i0, i1 = self.inter_start, self.inter_start + self.inter
+            if kind in CODEBOOKS:
+                return True if return_success else None
+            if kind == "suh":
+                if slab is None:
+                    param.data[expert_id].copy_(loaded_weight[i0:i1])
+                else:
+                    param.data[expert_id, slab].copy_(loaded_weight)
+                return True if return_success else None
+            assert self._layout is not None
+            index = self._layout.gpu_index[expert_id]
+            target = param.data
+            if index < 0:
+                index, target = self._layout.host_index[expert_id], self._host[name]
+            if kind == "trellis":
+                t0, t1 = i0 // TILE, i1 // TILE
+                if slab is None:
+                    target[index].copy_(loaded_weight[t0:t1])
+                else:
+                    n = t1 - t0
+                    target[index, :, slab * n : (slab + 1) * n].copy_(
+                        loaded_weight[:, t0:t1]
+                    )
+            elif kind == "svh":
+                if slab is None:
+                    target[index].copy_(loaded_weight)
+                else:
+                    target[index, slab * self.inter : (slab + 1) * self.inter].copy_(
+                        loaded_weight[i0:i1]
+                    )
+            else:
+                raise ValueError(f"unexpected EXL3 tensor {weight_name}")
+            return True if return_success else None
+
+        return load
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        ops = _ops()
+        device = layer.w13_trellis.device
+        # Per-device split-k workspace: before any CUDA-graph capture.
+        ops._C.moe_init_device(device.index)
+        layout = self._layout
+        assert layout is not None
+
+        def bank_tensors(src: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+            # The kernel reads K = 3 trellis tiles as stored: int32 views.
+            w13, w2 = src["w13_trellis"], src["w2_trellis"]
+            e = w13.shape[0]
+            return {
+                "w13": w13.view(torch.int32).view(
+                    e, w13.shape[1], w13.shape[2] // 4, 4, 24
+                ),
+                "w2": w2.view(torch.int32).view(
+                    e, w2.shape[1], w2.shape[2] // 4, 4, 24
+                ),
+                "svh13": src["w13_svh"],
+                "svh2": src["w2_svh"],
+            }
+
+        gpu_ids = torch.tensor(layout.gpu_experts, dtype=torch.long, device=device)
+        params = {n: getattr(layer, n).data for n in self._param_names()}
+        self.banks = [
+            ExpertBank(bank_tensors(params), expert_map_of(gpu_ids, layout.num_experts))
+        ]
+        if layout.num_host:
+            host = bank_tensors(self._host)
+            self.banks.append(
+                host_bank_from_cpu(
+                    host, layout.host_experts, layout.num_experts, device
+                )
+            )
+        self._host = {}
+        self.suh13 = layer.w13_suh.data
+        self.suh2 = layer.w2_suh.data
+        self.codebook_id = CODEBOOKS[self.codebook]
+        self.swiglu_limit = float(
+            getattr(layer, "swiglu_limit", None)
+            or getattr(
+                get_current_vllm_config().model_config.hf_text_config,
+                "swiglu_limit",
+                0.0,
+            )
+            or 0.0
+        )
+
+    @staticmethod
+    def _param_names() -> tuple[str, ...]:
+        return ("w13_trellis", "w2_trellis", "w13_svh", "w2_svh")
+
+    def get_fused_moe_quant_config(
+        self, layer: torch.nn.Module
+    ) -> FusedMoEQuantConfig | None:
+        return None
+
+    # ------------------------------------------------------------------ compute
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        shared_experts: SharedExperts | None,
+        shared_experts_input: torch.Tensor | None,
+    ) -> torch.Tensor:
+        if shared_experts is not None:
+            from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+                SharedExpertsOrder,
+            )
+
+            # Runs only shared experts configured to overlap inside the kernel.
+            shared_experts(
+                shared_experts_input, SharedExpertsOrder.MK_INTERNAL_OVERLAPPED
+            )
+        out = torch.empty_like(x)
+        for start in range(0, x.shape[0], CHUNK_TOKENS):
+            end = min(start + CHUNK_TOKENS, x.shape[0])
+            exl3_moe_banks(
+                x[start:end],
+                self.banks,
+                self.suh13,
+                self.suh2,
+                topk_weights[start:end],
+                topk_ids[start:end],
+                self.num_experts,
+                self.codebook_id,
+                self.swiglu_limit,
+                out[start:end],
+            )
+        return out
+
+
+def exl3_moe_banks(
+    x: torch.Tensor,
+    banks: list[ExpertBank],
+    suh13: torch.Tensor,
+    suh2: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    num_experts: int,
+    codebook: int,
+    swiglu_limit: float,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """One layer's EXL3 routed experts over `banks` (expert_banks.py), into
+    `out` `[T, H]` (router-weighted sum over each token's routes).
+
+    The input transforms read every expert's `suh` from one table, so they run
+    once over all slots; each bank's GEMMs write only the rows of the slots
+    routed to it, which is the contract of the Marlin-derived kernel (rows are
+    addressed through the bank's block-sorted routing). A bank no slot routes
+    to gets no blocks and reads none of its weights.
+    """
+    ops = _ops()
+    C = ops._C
+    tokens, hidden = x.shape
+    if tokens == 0:
+        return out
+    top_k = topk_ids.shape[1]
+    slots = tokens * top_k
+    inter = suh2.shape[1]
+    ids = topk_ids.to(torch.int32).contiguous()
+    block = ops.moe_block_size(tokens, top_k, num_experts)
+    routings = [
+        moe_align_block_size(
+            ids, block, num_experts, bank.expert_map, ignore_invalid_experts=True
+        )
+        for bank in banks
+    ]
+    f16 = dict(dtype=torch.float16, device=x.device)
+    xh = torch.empty((2 * slots, hidden), **f16)
+    C.moe_had_in(x.contiguous(), suh13, ids, xh)
+    gu = torch.empty((slots, 2 * inter), **f16)
+    for bank, (sorted_ids, expert_ids, num_post) in zip(banks, routings):
+        ops.exl3_moe_gemm(
+            xh, gu, bank["w13"], suh13, bank["svh13"], sorted_ids, expert_ids,
+            num_post, block, top_k, tokens, 2 * inter, hidden, codebook=codebook,
+            shard_end=inter, a_is_transformed=True,
+        )  # fmt: skip
+    act = torch.empty((slots, inter), **f16)
+    xd = torch.empty((slots, inter), **f16)
+    C.moe_glu_had_in(gu, suh2, ids, act, xd, swiglu_limit)
+    yd = xh[:slots]  # the gate slab is dead after the first GEMMs
+    for bank, (sorted_ids, expert_ids, num_post) in zip(banks, routings):
+        ops.exl3_moe_gemm(
+            xd, yd, bank["w2"], suh2, bank["svh2"], sorted_ids, expert_ids,
+            num_post, block, top_k, tokens, hidden, inter, codebook=codebook,
+            shard_end=0, a_is_transformed=True,
+        )  # fmt: skip
+    C.moe_combine(
+        yd, topk_weights.to(torch.float32).contiguous(), ids, num_experts, out
+    )
+    return out
+
+
+def exl3_expert_codebook(prefix: str, quant_cfg: dict[str, Any]) -> str:
+    """The codebook of the routed experts at `prefix`: the decoder's from
+    `codebook`, the DSpark drafter's (layers from num_hidden_layers on) MCG
+    unless the config says otherwise."""
+    match = _EXPERTS_RE.search(prefix)
+    num_layers = get_current_vllm_config().model_config.hf_text_config.num_hidden_layers
+    if match is not None and int(match.group(1)) >= num_layers:
+        return quant_cfg.get("mtp_codebook", "mcg")
+    return quant_cfg.get("codebook", "mul1")

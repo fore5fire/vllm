@@ -37,6 +37,7 @@ QuantizationMethods = Literal[
     "mxfp4",
     "gpt_oss_mxfp4",
     "deepseek_v4_fp8",
+    "deepseek_v4_exl3",
     "inkling2",
     "online",
     # Below are online quant shorthand names (see vllm.config.quantization).
@@ -135,6 +136,11 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
 
         deepseek_config = DeepseekV4FP8Config
 
+    # Checked on use: its routed experts need CUDA.
+    from vllm.models.deepseek_v41 import DeepseekV41Exl3Config
+
+    deepseek_exl3_config: type[QuantizationConfig] = DeepseekV41Exl3Config
+
     from vllm.models.inkling2.quant_config import Inkling2QuantConfig
 
     from .auto_awq import AutoAWQConfig
@@ -184,6 +190,7 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
         "mxfp4": Mxfp4Config,
         "gpt_oss_mxfp4": GptOssMxfp4Config,
         "deepseek_v4_fp8": deepseek_config,
+        "deepseek_v4_exl3": deepseek_exl3_config,
         "inkling2": Inkling2QuantConfig,
         "humming": HummingConfig,
         "online": OnlineQuantizationConfig,

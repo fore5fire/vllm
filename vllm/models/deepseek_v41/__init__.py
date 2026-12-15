@@ -5,7 +5,7 @@
 import importlib
 from typing import TYPE_CHECKING, Any
 
-from .quant_config import DeepseekV4FP8Config
+from .quant_config import DeepseekV4FP8Config, DeepseekV41Exl3Config
 
 if TYPE_CHECKING:
     from .nvidia.dspark import DSparkDeepseekV4ForCausalLM
@@ -14,6 +14,7 @@ if TYPE_CHECKING:
 __all__ = [
     "DSparkDeepseekV4ForCausalLM",
     "DeepseekV4FP8Config",
+    "DeepseekV41Exl3Config",
     "DeepseekV41ForCausalLM",
 ]
 
