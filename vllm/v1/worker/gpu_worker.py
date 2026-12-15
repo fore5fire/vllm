@@ -1111,7 +1111,11 @@ class Worker(WorkerBase):
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
         # Warmup forwards record expert load like real ones.
-        with self.model_runner.eplb.suppress():
+        route_counter = getattr(self.model_runner, "route_counter", None)
+        with (
+            self.model_runner.eplb.suppress(),
+            route_counter.suppress() if route_counter is not None else nullcontext(),
+        ):
             return self._compile_or_warm_up_model()
 
     def _compile_or_warm_up_model(self) -> CompilationTimes:

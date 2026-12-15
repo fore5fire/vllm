@@ -1,0 +1,524 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Routed experts split between GPU memory and pinned host memory.
+
+UVA weight offloading (`cpu_offload_params`) places whole parameters, and one
+MoE layer's routed experts are one parameter, so every token reads the
+offloaded layers over the interconnect. Routing is skewed: a small share of
+the (layer, expert) pairs takes a much smaller share of the selections. With
+`moe_expert_offload_gb`, the least-routed pairs (by `moe_expert_rankings`)
+go to host memory instead, and each MoE layer runs its experts as two banks:
+the experts in GPU memory and the experts in host memory, each with its own
+weight tensors and expert map from global expert id to bank index (-1 for the
+other bank's experts, as expert parallelism masks non-local experts).
+
+Nothing here depends on the expert weight format. A bank holds whatever
+`[E, ...]` tensors its kernel reads, by name, and `fused_moe_banks` runs the
+two grouped GEMMs of every bank through a `BankGemm`, which owns the kernel
+call; `MarlinBankGemm` (experts/marlin_moe.py) is one.
+"""
+
+import functools
+import json
+import weakref
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Protocol
+
+import torch
+
+from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
+    moe_align_block_size,
+)
+from vllm.model_executor.layers.fused_moe.utils import _resize_cache
+from vllm.utils.mem_utils import format_gib
+
+logger = init_logger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Host memory
+
+
+def empty_pinned(shape: Sequence[int], dtype: torch.dtype) -> torch.Tensor:
+    """An uninitialized CPU tensor in page-locked memory of exactly its size.
+
+    `torch.empty(..., pin_memory=True)` takes blocks from the caching host
+    allocator, which rounds every request up to a power of two (vLLM issue
+    #58178): a 0.8 GiB bank would hold 1 GiB of locked memory. Registering a
+    plain allocation with CUDA locks only its own pages; they stay registered
+    until the tensor's storage is freed.
+    """
+    tensor = torch.empty(tuple(shape), dtype=dtype, device="cpu")
+    nbytes = tensor.untyped_storage().nbytes()
+    if nbytes == 0:
+        return tensor
+    cudart = torch.cuda.cudart()
+    ptr = tensor.untyped_storage().data_ptr()
+    # cudaHostRegisterDefault: mapped and portable under UVA.
+    err = cudart.cudaHostRegister(ptr, nbytes, 0)
+    if int(err) != 0:
+        raise RuntimeError(
+            f"cudaHostRegister of {format_gib(nbytes)} GiB failed with error "
+            f"{int(err)}; is the locked-memory limit (ulimit -l) too low?"
+        )
+    # The storage outlives every view of it, so unregister when it goes.
+    weakref.finalize(tensor.untyped_storage(), cudart.cudaHostUnregister, ptr)
+    return tensor
+
+
+def _accelerator_view(cpu_tensor: torch.Tensor) -> torch.Tensor:
+    from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
+
+    return get_accelerator_view_from_cpu_tensor(cpu_tensor)
+
+
+# ---------------------------------------------------------------------------
+# Banks
+
+
+@dataclass
+class ExpertBank:
+    """Some of a layer's routed experts, in whatever tensors their kernel
+    reads.
+
+    `tensors` maps a kernel-defined name (e.g. "w13", "w2_scale") to an
+    `[num_experts_in_bank, ...]` tensor the GPU can read: GPU memory, or a UVA
+    view of `host[name]`.
+    """
+
+    tensors: dict[str, torch.Tensor]
+    # [global_num_experts] int32: index into this bank, or -1.
+    expert_map: torch.Tensor
+    # The pinned CPU tensors behind host-resident (UVA) tensors, by the same
+    # names; None when the bank is in GPU memory.
+    host: dict[str, torch.Tensor] | None = None
+
+    def __getitem__(self, name: str) -> torch.Tensor:
+        return self.tensors[name]
+
+    def get(self, name: str) -> torch.Tensor | None:
+        return self.tensors.get(name)
+
+    @property
+    def num_experts(self) -> int:
+        return next(iter(self.tensors.values())).shape[0]
+
+    @property
+    def nbytes(self) -> int:
+        return sum(t.numel() * t.element_size() for t in self.tensors.values())
+
+    def staged(self) -> "ExpertBank":
+        """A GPU-memory copy of a host-resident bank. Stream-ordered, so the
+        copy lives as long as the caller keeps it, typically one layer."""
+        assert self.host is not None
+        return ExpertBank(
+            {
+                name: torch.empty_like(t).copy_(self.host[name], non_blocking=True)
+                for name, t in self.tensors.items()
+            },
+            self.expert_map,
+        )
+
+
+@dataclass
+class ExpertBanks:
+    """A MoE layer's routed experts as a GPU bank and a host bank."""
+
+    gpu: ExpertBank
+    host: ExpertBank
+    # Steps with at least this many tokens run the host bank from a GPU copy
+    # (ExpertBank.staged); 0 never does.
+    stage_tokens: int = 0
+
+    def banks_for(self, num_tokens: int) -> tuple[ExpertBank, ...]:
+        host = self.host
+        if (
+            self.stage_tokens
+            and num_tokens >= self.stage_tokens
+            # A capture would bake in one step's copy, and the copy is the
+            # host read the captured decode steps avoid.
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            host = host.staged()
+        return (self.gpu, host)
+
+
+def expert_map_of(experts: torch.Tensor, num_experts: int) -> torch.Tensor:
+    """`[num_experts]` int32 map from global expert id to the position of
+    that id in `experts`, -1 for ids not in it."""
+    expert_map = torch.full(
+        (num_experts,), -1, dtype=torch.int32, device=experts.device
+    )
+    expert_map[experts] = torch.arange(
+        experts.numel(), dtype=torch.int32, device=experts.device
+    )
+    return expert_map
+
+
+def host_bank_from_cpu(
+    host: Mapping[str, torch.Tensor],
+    experts: Sequence[int],
+    num_experts: int,
+    device: torch.device,
+) -> ExpertBank:
+    """A bank over pinned CPU tensors, read in place by `device` (UVA)."""
+    ids = torch.tensor(sorted(experts), dtype=torch.long, device=device)
+    if device.type == "cpu":
+        return ExpertBank(dict(host), expert_map_of(ids, num_experts), dict(host))
+    return ExpertBank(
+        {name: _accelerator_view(t) for name, t in host.items()},
+        expert_map_of(ids, num_experts),
+        dict(host),
+    )
+
+
+def split_expert_banks(
+    tensors: Mapping[str, torch.Tensor],
+    host_experts: Sequence[int],
+) -> tuple[ExpertBank, ExpertBank]:
+    """Split `[E, ...]` tensors into a GPU bank of the experts not in
+    `host_experts` and a pinned host bank of those that are.
+
+    Each bank's tensors are fresh, so dropping the inputs frees the experts
+    the GPU bank does not hold.
+    """
+    first = next(iter(tensors.values()))
+    num_experts, device = first.shape[0], first.device
+    host_ids = torch.tensor(sorted(host_experts), dtype=torch.long, device=device)
+    is_host = torch.zeros(num_experts, dtype=torch.bool, device=device)
+    is_host[host_ids] = True
+    gpu_ids = torch.nonzero(~is_host).flatten()
+
+    gpu = {name: t.index_select(0, gpu_ids) for name, t in tensors.items()}
+    host_cpu = {}
+    for name, t in tensors.items():
+        shape = (host_ids.numel(), *t.shape[1:])
+        if device.type == "cpu":
+            cpu = torch.empty(shape, dtype=t.dtype)
+        else:
+            cpu = empty_pinned(shape, t.dtype)
+        cpu.copy_(t.index_select(0, host_ids))
+        host_cpu[name] = cpu
+    return (
+        ExpertBank(gpu, expert_map_of(gpu_ids, num_experts)),
+        host_bank_from_cpu(host_cpu, host_experts, num_experts, device),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Placement
+
+
+def load_route_counts(path: str) -> dict[int, list[int]]:
+    """Per-layer routed-expert selection counts from a
+    `moe_route_counts_path` file."""
+    with open(path) as f:
+        data = json.load(f)
+    return {int(layer): list(row) for layer, row in data["layers"].items()}
+
+
+def select_host_experts(
+    counts: Mapping[int, Sequence[int]], num_host: int, min_gpu: int
+) -> dict[int, list[int]]:
+    """The `num_host` globally least-selected (layer, expert) pairs, leaving at
+    least `min_gpu` experts of every layer on the GPU.
+
+    Raw counts compare across layers because every token selects the same
+    number of experts in every layer. Ties go to the lower layer, then the
+    lower expert, so every TP rank derives the same placement.
+    """
+    pairs = sorted(
+        (count, layer, expert)
+        for layer, row in counts.items()
+        for expert, count in enumerate(row)
+    )
+    room = {layer: max(0, len(row) - min_gpu) for layer, row in counts.items()}
+    chosen: dict[int, list[int]] = {}
+    for _, layer, expert in pairs:
+        if num_host <= 0:
+            break
+        if room[layer] > 0:
+            chosen.setdefault(layer, []).append(expert)
+            room[layer] -= 1
+            num_host -= 1
+    return {layer: sorted(experts) for layer, experts in sorted(chosen.items())}
+
+
+def uniform_host_experts(
+    layers: Sequence[int], num_experts: int, num_host: int, min_gpu: int
+) -> dict[int, list[int]]:
+    """Without routing counts: the same number of experts from every layer,
+    the highest expert ids, lower layers taking the remainder. Expert ids say
+    nothing about routing, so this only serves a first run that counts."""
+    if not layers:
+        return {}
+    per_layer, extra = divmod(num_host, len(layers))
+    room = max(0, num_experts - min_gpu)
+    plan = {}
+    for i, layer in enumerate(sorted(layers)):
+        n = min(room, per_layer + (1 if i < extra else 0))
+        if n:
+            plan[layer] = list(range(num_experts - n, num_experts))
+    return plan
+
+
+@functools.cache
+def _host_expert_plan(
+    path: str | None,
+    num_host: int,
+    min_gpu: int,
+    expert_bytes: int,
+    moe_layers: tuple[int, ...],
+    num_experts: int,
+) -> dict[int, list[int]]:
+    if path is None:
+        plan = uniform_host_experts(moe_layers, num_experts, num_host, min_gpu)
+        source = "no moe_expert_rankings: the highest expert ids of every layer"
+        host_share = None
+    else:
+        counts = {
+            layer: row
+            for layer, row in load_route_counts(path).items()
+            if layer in moe_layers
+        }
+        plan = select_host_experts(counts, num_host, min_gpu)
+        total = sum(sum(row) for row in counts.values())
+        host_share = sum(counts[layer][e] for layer, es in plan.items() for e in es)
+        host_share = 100 * host_share / max(total, 1)
+        source = path
+    placed = sum(len(v) for v in plan.values())
+    sizes = [len(v) for v in plan.values()] or [0]
+    logger.info(
+        "Keeping %d routed experts (%s GiB per GPU) in host memory across %d of "
+        "%d MoE layers (%d to %d per layer)%s; placement from %s.",
+        placed,
+        format_gib(placed * expert_bytes),
+        len(plan),
+        len(moe_layers),
+        min(sizes),
+        max(sizes),
+        ""
+        if host_share is None
+        else f"; they took {host_share:.2f}% of the counted selections",
+        source,
+    )
+    if placed < num_host:
+        logger.warning(
+            "moe_expert_offload_gb asks for %d host-resident experts, but "
+            "moe_expert_min_gpu leaves room for %d.",
+            num_host,
+            placed,
+        )
+    return plan
+
+
+def moe_layer_indices() -> tuple[int, ...]:
+    """Indices of the target model's decoder layers that have routed
+    experts: below `num_hidden_layers` (draft layers such as MTP / DSpark
+    follow them) and from `first_k_dense_replace` on."""
+    from vllm.config import get_current_vllm_config
+
+    hf_config = get_current_vllm_config().model_config.hf_text_config
+    first = getattr(hf_config, "first_k_dense_replace", 0) or 0
+    return tuple(range(first, hf_config.num_hidden_layers))
+
+
+def plan_host_experts(
+    layer_index: int, num_experts: int, expert_bytes: int
+) -> list[int]:
+    """Routed experts of decoder layer `layer_index` that `moe_expert_offload_gb`
+    (GiB of experts per GPU) places in host memory, ranked by
+    `moe_expert_rankings`; empty when not configured and for draft layers."""
+    from vllm.config import get_current_vllm_config_or_none
+
+    vllm_config = get_current_vllm_config_or_none()
+    if vllm_config is None:
+        return []
+    uva = vllm_config.offload_config.uva
+    if uva.moe_expert_offload_gb <= 0:
+        return []
+    moe_layers = moe_layer_indices()
+    if layer_index not in moe_layers:
+        return []
+    num_host = int(uva.moe_expert_offload_gb * (1 << 30)) // expert_bytes
+    plan = _host_expert_plan(
+        uva.moe_expert_rankings,
+        num_host,
+        uva.moe_expert_min_gpu,
+        expert_bytes,
+        moe_layers,
+        num_experts,
+    )
+    host = plan.get(layer_index, [])
+    if host and max(host) >= num_experts:
+        raise ValueError(
+            f"{uva.moe_expert_rankings} ranks expert {max(host)} of layer "
+            f"{layer_index}, which has {num_experts} routed experts."
+        )
+    return host
+
+
+# ---------------------------------------------------------------------------
+# Compute
+
+
+class BankGemm(Protocol):
+    """The grouped GEMMs of one expert-weight format, run over one bank.
+
+    Both GEMMs take the block-sorted routing `moe_align_block_size` builds
+    from the bank's expert map: `sorted_token_ids` (route rows, padded per
+    block), `expert_ids` (bank index per block, -1 for blocks to skip) and
+    `num_tokens_post_padded`. They write only the rows of the routes their
+    bank holds.
+    """
+
+    def block_size_m(self, num_tokens: int, top_k: int, num_experts: int) -> int:
+        """Rows per block for `num_tokens` tokens spread over `num_experts`."""
+        ...
+
+    def gemm1(
+        self,
+        bank: ExpertBank,
+        a: torch.Tensor,
+        out: torch.Tensor,
+        routing: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        block_size_m: int,
+        topk_weights: torch.Tensor,
+        top_k: int,
+        mul_topk_weights: bool,
+    ) -> None:
+        """`out[route] = a[token] @ w13[expert]^T`, out `[M * top_k, N13]`."""
+        ...
+
+    def gemm2(
+        self,
+        bank: ExpertBank,
+        a: torch.Tensor,
+        out: torch.Tensor,
+        routing: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        block_size_m: int,
+        topk_weights: torch.Tensor,
+        mul_topk_weights: bool,
+    ) -> None:
+        """`out[route] = a[route] @ w2[expert]^T`, a `[M * top_k, N]`."""
+        ...
+
+    def intermediate_size(self, bank: ExpertBank) -> int:
+        """N: the per-rank intermediate size the bank's GEMM1 produces per
+        shard (half its output when gated)."""
+        ...
+
+
+def fused_moe_banks(
+    hidden_states: torch.Tensor,
+    banks: Sequence[ExpertBank],
+    gemm: BankGemm,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    global_num_experts: int,
+    activation: MoEActivation,
+    activation_func: Callable[..., None],
+    intermediate_cache13: torch.Tensor,
+    intermediate_cache2: torch.Tensor,
+    apply_router_weight_on_input: bool = False,
+    mul_topk_weights_in_gemm2: bool = True,
+) -> torch.Tensor:
+    """A layer's routed experts held in several banks, before the top-k
+    reduction: returns the `[M * topk, K]` per-route outputs.
+
+    Each bank's expert map routes only its own experts to it, so every
+    (token, expert) row of the intermediate caches is written by exactly one
+    bank's GEMMs, and one activation covers them all. A bank no token routes
+    to gets no blocks, and its GEMMs read none of its weights.
+    """
+    M, K = hidden_states.size()
+    topk = topk_ids.size(1)
+    N = gemm.intermediate_size(banks[0])
+    w13_num_shards = 2 if activation.is_gated else 1
+    assert hidden_states.is_contiguous()
+    assert topk_weights.dtype == torch.float32
+
+    cache1 = _resize_cache(intermediate_cache13, (M * topk, w13_num_shards * N))
+    cache2 = _resize_cache(intermediate_cache2, (M * topk, N))
+    cache3 = _resize_cache(intermediate_cache13, (M * topk, K))
+
+    # Tokens per expert do not depend on how the experts are banked: every
+    # bank takes the block size the whole layer would, which also keeps small
+    # steps bitwise equal to the one-bank kernel.
+    block_size_m = gemm.block_size_m(M, topk, global_num_experts)
+    blocks = []
+    for bank in banks:
+        routing = moe_align_block_size(
+            topk_ids,
+            block_size_m,
+            global_num_experts,
+            bank.expert_map,
+            ignore_invalid_experts=True,
+        )
+        blocks.append((block_size_m, routing))
+        gemm.gemm1(
+            bank,
+            hidden_states,
+            cache1,
+            routing,
+            block_size_m,
+            topk_weights,
+            topk,
+            mul_topk_weights=apply_router_weight_on_input,
+        )
+
+    activation_func(
+        activation, cache2, cache1.view(-1, w13_num_shards * N), topk_ids=topk_ids
+    )
+
+    for bank, (block_size_m, routing) in zip(banks, blocks):
+        gemm.gemm2(
+            bank,
+            cache2,
+            cache3,
+            routing,
+            block_size_m,
+            topk_weights,
+            mul_topk_weights=mul_topk_weights_in_gemm2
+            and not apply_router_weight_on_input,
+        )
+    return cache3
+
+
+@dataclass
+class BankLayout:
+    """Where each of a layer's routed experts lives while its weights load:
+    the bank and the index in it."""
+
+    host_experts: list[int]
+    num_experts: int
+    gpu_index: list[int] = field(init=False)
+    host_index: list[int] = field(init=False)
+
+    def __post_init__(self) -> None:
+        host = set(self.host_experts)
+        self.gpu_index = [-1] * self.num_experts
+        self.host_index = [-1] * self.num_experts
+        g = h = 0
+        for e in range(self.num_experts):
+            if e in host:
+                self.host_index[e] = h
+                h += 1
+            else:
+                self.gpu_index[e] = g
+                g += 1
+
+    @property
+    def num_gpu(self) -> int:
+        return self.num_experts - len(self.host_experts)
+
+    @property
+    def num_host(self) -> int:
+        return len(self.host_experts)
+
+    @property
+    def gpu_experts(self) -> list[int]:
+        return [e for e in range(self.num_experts) if self.gpu_index[e] >= 0]
