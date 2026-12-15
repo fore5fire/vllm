@@ -618,3 +618,28 @@ def test_empty_pinned_stays_registered_while_a_view_lives(monkeypatch):
     del view
     gc.collect()
     assert len(calls) == 1
+
+
+@pytest.mark.skipif(not _HAS_MARLIN_CUDA, reason="needs CUDA sm80+")
+@pytest.mark.parametrize("num_tokens", [1, 6, 48, 256])
+def test_two_banks_384_experts_with_padding_rows(num_tokens):
+    """DeepSeek-V4.1-Flash's full expert count (block sizes as served) with
+    padded tokens (all routes -1): the real tokens match the one-bank kernel
+    to FP32-summation-order rounding."""
+    device = torch.device("cuda")
+    num_experts = 384
+    tensors = _random_mxfp4_marlin_layer(num_experts, _K, _N, device)
+    gen = torch.Generator().manual_seed(num_tokens)
+    host_experts = sorted(torch.randperm(num_experts, generator=gen)[:250].tolist())
+    gpu, host = split_expert_banks(tensors, host_experts)
+    x = (torch.randn(num_tokens, _K, generator=gen) / 4).to(torch.bfloat16).to(device)
+    topk_weights, topk_ids = _routing(num_tokens, num_experts, _TOPK, gen, device)
+    real = torch.ones(num_tokens, dtype=torch.bool)
+    if num_tokens > 1:
+        real[num_tokens // 2 :: 3] = False  # CUDA-graph / DP padding rows
+    topk_ids[~real.to(device)] = -1
+    ref = _one_bank(x, tensors, topk_weights, topk_ids, num_experts)
+    out = _two_banks(x, (gpu, host), topk_weights, topk_ids, num_experts)
+    torch.accelerator.synchronize()
+    ref, out = ref[real.to(device)].float(), out[real.to(device)].float()
+    assert (out - ref).norm() / ref.norm() < 2e-3

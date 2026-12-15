@@ -408,14 +408,25 @@ def _host_expert_plan(
 
 
 def moe_layer_indices() -> tuple[int, ...]:
-    """Indices of the target model's decoder layers that have routed
-    experts: below `num_hidden_layers` (draft layers such as MTP / DSpark
-    follow them) and from `first_k_dense_replace` on."""
+    """Indices of the target model's decoder layers with routed experts that
+    this pipeline stage holds: below `num_hidden_layers` (draft layers such
+    as MTP / DSpark follow them), from `first_k_dense_replace` on. The
+    per-GPU budget is spread over these only."""
     from vllm.config import get_current_vllm_config
+    from vllm.distributed.utils import get_pp_indices
 
-    hf_config = get_current_vllm_config().model_config.hf_text_config
+    vllm_config = get_current_vllm_config()
+    hf_config = vllm_config.model_config.hf_text_config
+    num_layers = hf_config.num_hidden_layers
     first = getattr(hf_config, "first_k_dense_replace", 0) or 0
-    return tuple(range(first, hf_config.num_hidden_layers))
+    pp_size = vllm_config.parallel_config.pipeline_parallel_size
+    start, end = 0, num_layers
+    if pp_size > 1:
+        from vllm.distributed import get_pp_group
+
+        pp_rank = get_pp_group().rank_in_group
+        start, end = get_pp_indices(num_layers, pp_rank, pp_size)
+    return tuple(range(max(first, start), end))
 
 
 def plan_host_experts(
