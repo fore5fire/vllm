@@ -50,7 +50,10 @@ from vllm.model_executor.layers.fused_moe.expert_banks import (
     empty_pinned,
     expert_map_of,
     host_bank_from_cpu,
+    host_row_heat,
+    place_pending_host_memory,
     plan_host_experts,
+    plan_host_experts_balanced,
 )
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
     FusedMoEMethodBase,
@@ -97,9 +100,27 @@ def _ops():
     return ops
 
 
-def intermediate_blocks(intermediate: int, tp_size: int, tp_rank: int) -> range:
+@functools.cache
+def _checkpoint_files() -> tuple[str, ...]:
+    import glob
+    import os
+
+    from vllm.config import get_current_vllm_config_or_none
+
+    config = get_current_vllm_config_or_none()
+    if config is None:
+        return ()
+    model = config.model_config.model
+    return tuple(sorted(glob.glob(os.path.join(model, "*.safetensors"))))
+
+
+def intermediate_blocks(
+    intermediate: int, tp_size: int, tp_rank: int, layer_index: int = 0
+) -> range:
     """The 128-wide blocks of the intermediate dimension TP rank `tp_rank`
-    holds: whole blocks, the first `blocks % tp_size` ranks one more."""
+    holds in layer `layer_index`: whole blocks, `blocks % tp_size` ranks one
+    more, which ranks rotating with the layer so that each holds the same
+    share over the model."""
     if intermediate % HAD_BLOCK:
         raise ValueError(
             f"EXL3 experts need an intermediate size divisible by {HAD_BLOCK}, "
@@ -109,8 +130,10 @@ def intermediate_blocks(intermediate: int, tp_size: int, tp_rank: int) -> range:
     if blocks < tp_size:
         raise ValueError(f"{blocks} Hadamard blocks cannot be split over TP={tp_size}")
     base, extra = divmod(blocks, tp_size)
-    start = tp_rank * base + min(tp_rank, extra)
-    return range(start, start + base + (1 if tp_rank < extra else 0))
+    first = layer_index * extra % tp_size
+    widths = [base + ((r - first) % tp_size < extra) for r in range(tp_size)]
+    start = sum(widths[:tp_rank])
+    return range(start, start + widths[tp_rank])
 
 
 class Exl3MoEMethod(FusedMoEMethodBase):
@@ -144,8 +167,11 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             raise ValueError("EXL3 routed experts do not support expert bias")
         if hidden_size % HAD_BLOCK:
             raise ValueError(f"EXL3 experts need hidden % {HAD_BLOCK} == 0")
+        from vllm.model_executor.models.utils import extract_layer_index
+
+        layer_index = extract_layer_index(layer.layer_name)
         blocks = intermediate_blocks(
-            moe.intermediate_size, parallel.tp_size, parallel.tp_rank
+            moe.intermediate_size, parallel.tp_size, parallel.tp_rank, layer_index
         )
         self.inter = len(blocks) * HAD_BLOCK
         self.inter_start = blocks.start * HAD_BLOCK
@@ -165,19 +191,27 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             torch.Size(s).numel() * torch.empty((), dtype=d).element_size()
             for s, d in shapes.values()
         )
-        from vllm.model_executor.models.utils import extract_layer_index
-
-        # The bytes of an expert at the mean width over the ranks (fractional
-        # blocks): ranks with an extra block offload the difference.
-        mean_inter = moe.intermediate_size / parallel.tp_size
-        mean_bytes = round(expert_bytes * mean_inter / self.inter)
-        host_experts = plan_host_experts(
-            extract_layer_index(layer.layer_name),
-            num_experts,
-            expert_bytes,
-            mean_expert_bytes=None if mean_bytes == expert_bytes else mean_bytes,
-        )
+        # Bytes per 128-block of intermediate (the scales of w2's output
+        # do not scale with it).
+        fixed = hidden_size * 2
+        per_block = (expert_bytes - fixed) // (self.inter // HAD_BLOCK)
+        num_blocks, num_ranks = moe.intermediate_size // HAD_BLOCK, parallel.tp_size
+        base, num_wide = divmod(num_blocks, num_ranks)
+        if num_wide == 0:
+            host_experts = plan_host_experts(layer_index, num_experts, expert_bytes)
+        else:
+            host_experts = plan_host_experts_balanced(
+                layer_index,
+                num_experts,
+                mean_bytes=round(fixed + per_block * num_blocks / num_ranks),
+                wide_bytes=fixed + per_block * (base + 1),
+                narrow_bytes=fixed + per_block * base,
+                num_wide=num_wide,
+                num_ranks=num_ranks,
+                wide=self.inter // HAD_BLOCK > base,
+            )
         layout = BankLayout(host_experts, num_experts)
+        heat = host_row_heat(layer_index, num_experts, expert_bytes, host_experts)
         self._layout = layout
         device = torch.get_default_device()
 
@@ -191,7 +225,7 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             if layout.num_host and device.type != "meta":
                 # Loaded in place (every byte is written): the kernel reads
                 # the checkpoint layout.
-                host = empty_pinned((layout.num_host, *shape), dtype)
+                host = empty_pinned((layout.num_host, *shape), dtype, heat)
                 self._host.tensors[name] = host
         # Every expert's input scales stay on the GPU (module docstring).
         for name, shape in (
@@ -237,6 +271,8 @@ class Exl3MoEMethod(FusedMoEMethodBase):
                     param.data[expert_id, slab].copy_(loaded_weight)
                 return True if return_success else None
             assert self._layout is not None
+            # The first weight of the model: every layer's host bank exists.
+            place_pending_host_memory(_checkpoint_files())
             if loaded_weight.dim() > 3 or not 0 <= expert_id < self._layout.num_experts:
                 raise ValueError(
                     f"{weight_name}: EXL3 experts load one expert at a time"

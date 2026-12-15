@@ -81,13 +81,15 @@ def load_rank(
     layer = torch.nn.Module()
     layer.layer_name = "model.layers.3.ffn.experts"
     layer.swiglu_limit = LIMIT
-    plan = exl3.plan_host_experts
+    plan, balanced = exl3.plan_host_experts, exl3.plan_host_experts_balanced
     exl3.plan_host_experts = lambda *a, **k: list(host_experts)
+    exl3.plan_host_experts_balanced = lambda *a, **k: list(host_experts)
     try:
         with torch.device("cuda"):
             method.create_weights(layer, num, hidden, inter // tp_size, torch.bfloat16)
     finally:
         exl3.plan_host_experts = plan
+        exl3.plan_host_experts_balanced = balanced
     marker = f"{codebook}"
     for e in range(num):
         for w in ("w1", "w3", "w2"):
@@ -127,7 +129,8 @@ def test_rank_slices_sum_to_whole_layer(tp_size, host, codebook):
     widths = [m.inter for m in methods]
     assert sum(widths) == INTER and all(w % 128 == 0 for w in widths)
     if tp_size == 4:
-        assert widths == [640, 640, 512, 512]
+        # Layer 3: the two wide ranks rotate to ranks 2 and 3.
+        assert widths == [512, 512, 640, 640]
     for m in methods:
         assert len(m.banks) == (2 if host else 1)
         if host:
@@ -150,6 +153,12 @@ def test_intermediate_blocks():
 
     assert [len(intermediate_blocks(2304, 4, r)) for r in range(4)] == [5, 5, 4, 4]
     assert [intermediate_blocks(2304, 4, r).start for r in range(4)] == [0, 5, 10, 14]
+    # The wide ranks rotate: every rank is wide in half of the layers.
+    assert [len(intermediate_blocks(2304, 4, r, 1)) for r in range(4)] == [4, 4, 5, 5]
+    assert [intermediate_blocks(2304, 4, r, 1).start for r in range(4)] == [0, 4, 8, 13]
+    wide = [sum(len(intermediate_blocks(2304, 4, r, layer)) for layer in range(40))
+            for r in range(4)]  # fmt: skip
+    assert wide == [180] * 4
     assert [len(intermediate_blocks(2304, 2, r)) for r in range(2)] == [9, 9]
     assert len(intermediate_blocks(2304, 1, 0)) == 18
     with pytest.raises(ValueError):

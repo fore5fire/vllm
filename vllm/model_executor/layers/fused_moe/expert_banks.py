@@ -42,7 +42,11 @@ logger = init_logger(__name__)
 # Host memory
 
 
-def empty_pinned(shape: Sequence[int], dtype: torch.dtype) -> torch.Tensor:
+def empty_pinned(
+    shape: Sequence[int],
+    dtype: torch.dtype,
+    row_heat: Sequence[int] | None = None,
+) -> torch.Tensor:
     """An uninitialized CPU tensor in page-locked memory of exactly its size.
 
     `torch.empty(..., pin_memory=True)` takes blocks from the caching host
@@ -52,9 +56,61 @@ def empty_pinned(shape: Sequence[int], dtype: torch.dtype) -> torch.Tensor:
     until the tensor's storage is freed.
     """
     tensor = torch.empty(tuple(shape), dtype=dtype, device="cpu")
+    if row_heat is not None:
+        # Placed and registered later, hottest rows first.
+        _pending.append((tensor, list(row_heat)))
+        return tensor
+    _register_pinned(tensor)
+    return tensor
+
+
+# Host tensors allocated with `row_heat`, not touched or registered yet.
+_pending: list[tuple[torch.Tensor, list[int]]] = []
+
+
+def place_pending_host_memory(drop_cache_files: Sequence[str] = ()) -> None:
+    """Touch the rows of every pending `empty_pinned(..., row_heat=...)`
+    tensor of this process, hottest (most-routed) first over all of them,
+    then register them with CUDA.
+
+    The GPUs read host memory on their own NUMA node ~1.5x faster when they
+    all read at once (15 against 10 GB/s each on the 4x A100 box), and pages
+    go to the node of the thread that first touches them (the workers run on
+    the GPUs' node) until it is full. The container forbids mbind, so the
+    order of first touch decides which experts get the near node. The page
+    cache of `drop_cache_files` (the checkpoint, read at every start) is
+    dropped first: the kernel does not reclaim it for an allocation that can
+    spill to another node.
+    """
+    import os
+
+    if not _pending:
+        return
+    for path in drop_cache_files:
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except OSError:
+            continue
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+    order = sorted(
+        (-heat, i, row)
+        for i, (_, heats) in enumerate(_pending)
+        for row, heat in enumerate(heats)
+    )
+    for _, i, row in order:
+        _pending[i][0][row].zero_()
+    for tensor, _ in _pending:
+        _register_pinned(tensor)
+    _pending.clear()
+
+
+def _register_pinned(tensor: torch.Tensor) -> None:
     nbytes = tensor.untyped_storage().nbytes()
     if nbytes == 0:
-        return tensor
+        return
     cudart = torch.cuda.cudart()
     ptr = tensor.untyped_storage().data_ptr()
     # cudaHostRegisterDefault: mapped and portable under UVA.
@@ -66,7 +122,6 @@ def empty_pinned(shape: Sequence[int], dtype: torch.dtype) -> torch.Tensor:
         )
     # The storage outlives every view of it, so unregister when it goes.
     weakref.finalize(tensor.untyped_storage(), cudart.cudaHostUnregister, ptr)
-    return tensor
 
 
 def _accelerator_view(cpu_tensor: torch.Tensor) -> torch.Tensor:
@@ -429,6 +484,41 @@ def moe_layer_indices() -> tuple[int, ...]:
     return tuple(range(max(first, start), end))
 
 
+def _plan_args(
+    num_experts: int, expert_bytes: int, mean_expert_bytes: int | None
+) -> tuple | None:
+    """The arguments of `_host_expert_plan` for the current config, or None
+    when experts are not placed per expert."""
+    from vllm.config import get_current_vllm_config_or_none
+
+    vllm_config = get_current_vllm_config_or_none()
+    if vllm_config is None:
+        return None
+    uva = vllm_config.offload_config.uva
+    if uva.moe_expert_offload_gb <= 0:
+        return None
+    moe_layers = moe_layer_indices()
+    budget = int(uva.moe_expert_offload_gb * (1 << 30))
+    if mean_expert_bytes is not None:
+        excess = expert_bytes - mean_expert_bytes
+        budget += excess * num_experts * len(moe_layers)
+    num_host = max(0, budget) // expert_bytes
+    decode = uva.moe_expert_rank_decode
+    if decode is None:
+        # Staged prefill steps read the host experts once per layer: only
+        # decode-step routing costs interconnect reads per token.
+        decode = uva.moe_expert_stage_tokens > 0
+    return (
+        uva.moe_expert_rankings,
+        num_host,
+        uva.moe_expert_min_gpu,
+        expert_bytes,
+        moe_layers,
+        num_experts,
+        decode,
+    )
+
+
 def plan_host_experts(
     layer_index: int,
     num_experts: int,
@@ -445,43 +535,108 @@ def plan_host_experts(
     excess over the average to the host, so that every rank keeps the same
     GPU memory for experts (and the KV pool, sized by the fullest GPU, wastes
     none)."""
-    from vllm.config import get_current_vllm_config_or_none
-
-    vllm_config = get_current_vllm_config_or_none()
-    if vllm_config is None:
+    args = _plan_args(num_experts, expert_bytes, mean_expert_bytes)
+    if args is None or layer_index not in args[4]:
         return []
-    uva = vllm_config.offload_config.uva
-    if uva.moe_expert_offload_gb <= 0:
-        return []
-    moe_layers = moe_layer_indices()
-    if layer_index not in moe_layers:
-        return []
-    budget = int(uva.moe_expert_offload_gb * (1 << 30))
-    if mean_expert_bytes is not None:
-        excess = expert_bytes - mean_expert_bytes
-        budget += excess * num_experts * len(moe_layers)
-    num_host = max(0, budget) // expert_bytes
-    decode = uva.moe_expert_rank_decode
-    if decode is None:
-        # Staged prefill steps read the host experts once per layer: only
-        # decode-step routing costs interconnect reads per token.
-        decode = uva.moe_expert_stage_tokens > 0
-    plan = _host_expert_plan(
-        uva.moe_expert_rankings,
-        num_host,
-        uva.moe_expert_min_gpu,
-        expert_bytes,
-        moe_layers,
-        num_experts,
-        decode,
-    )
+    plan = _host_expert_plan(*args)
     host = plan.get(layer_index, [])
     if host and max(host) >= num_experts:
         raise ValueError(
-            f"{uva.moe_expert_rankings} ranks expert {max(host)} of layer "
+            f"{args[0]} ranks expert {max(host)} of layer "
             f"{layer_index}, which has {num_experts} routed experts."
         )
     return host
+
+
+@functools.cache
+def _balanced_split(
+    args: tuple,
+    layer_index: int,
+    wide_bytes: int,
+    narrow_bytes: int,
+    num_wide: int,
+    num_ranks: int,
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """(host experts of a wide rank, of a narrow rank) of one layer: the
+    average plan's host bytes of the layer, split so that every rank reads
+    the same bytes per token from the host (route counts x expert bytes)."""
+    plan = _host_expert_plan(*args)
+    path, min_gpu, mean_bytes, num_experts, decode = (
+        args[0], args[2], args[3], args[5], args[6]
+    )  # fmt: skip
+    k = len(plan.get(layer_index, []))
+    if path is None:
+        counts = [0] * num_experts
+    else:
+        counts = load_route_counts(path, decode=decode)[layer_index]
+    order = sorted(range(num_experts), key=lambda e: (counts[e], e))
+    prefix = [0]
+    for e in order:
+        prefix.append(prefix[-1] + counts[e])
+    room = num_experts - min_gpu
+    budget = num_ranks * mean_bytes * k
+    num_narrow = num_ranks - num_wide
+    best = None
+    for k_wide in range(0, min(k, room) + 1):
+        k_narrow = round((budget - num_wide * wide_bytes * k_wide)
+                         / (num_narrow * narrow_bytes))  # fmt: skip
+        if not 0 <= k_narrow <= room:
+            continue
+        gap = abs(wide_bytes * prefix[k_wide] - narrow_bytes * prefix[k_narrow])
+        # Without counts every split has zero traffic: keep the bytes even.
+        key = (gap, abs(wide_bytes * k_wide - narrow_bytes * k_narrow))
+        if best is None or key < best[0]:
+            best = (key, k_wide, k_narrow)
+    if best is None:
+        return tuple(sorted(plan.get(layer_index, []))), tuple(
+            sorted(plan.get(layer_index, []))
+        )
+    _, k_wide, k_narrow = best
+    return tuple(sorted(order[:k_wide])), tuple(sorted(order[:k_narrow]))
+
+
+def plan_host_experts_balanced(
+    layer_index: int,
+    num_experts: int,
+    mean_bytes: int,
+    wide_bytes: int,
+    narrow_bytes: int,
+    num_wide: int,
+    num_ranks: int,
+    wide: bool,
+) -> list[int]:
+    """`plan_host_experts` for TP ranks that hold experts of two sizes in a
+    layer (`num_wide` ranks of `wide_bytes`, the rest `narrow_bytes`, which
+    ranks are wide rotating over the layers). Layers synchronize the ranks,
+    so a layer takes as long as its slowest rank: the average plan's host
+    bytes of each layer are split so that every rank reads the same bytes
+    from the host per token (wide ranks keep more of the layer on the GPU),
+    and with the wide ranks rotating, every rank holds the same GPU bytes."""
+    args = _plan_args(num_experts, mean_bytes, None)
+    if args is None or layer_index not in args[4]:
+        return []
+    wide_set, narrow_set = _balanced_split(
+        args, layer_index, wide_bytes, narrow_bytes, num_wide, num_ranks
+    )
+    return list(wide_set if wide else narrow_set)
+
+
+def host_row_heat(
+    layer_index: int,
+    num_experts: int,
+    expert_bytes: int,
+    host_experts: Sequence[int],
+    mean_expert_bytes: int | None = None,
+) -> list[int]:
+    """Route counts of the host-bank rows of layer `layer_index` (rows follow
+    expert ids, as in BankLayout), from `moe_expert_rankings`; zeros without
+    one. For `place_pending_host_memory`."""
+    args = _plan_args(num_experts, expert_bytes, mean_expert_bytes)
+    order = sorted(host_experts)
+    if args is None or args[0] is None:
+        return [0] * len(order)
+    counts = load_route_counts(args[0], decode=args[6])
+    return [counts[layer_index][e] for e in order]
 
 
 # ---------------------------------------------------------------------------

@@ -513,9 +513,8 @@ class MarlinMxfp4MoEMethod(Mxfp4MoEMethod):
             + hidden_size * intermediate_size_per_partition // 2
             + hidden_size * intermediate_size_per_partition // 32
         )
-        host_experts = plan_host_experts(
-            extract_layer_index(layer.layer_name), num_experts, expert_bytes
-        )
+        layer_index = extract_layer_index(layer.layer_name)
+        host_experts = plan_host_experts(layer_index, num_experts, expert_bytes)
         if not host_experts:
             return None
         if self.moe.moe_parallel_config.use_ep or num_experts != self.moe.num_experts:

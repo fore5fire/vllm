@@ -667,3 +667,55 @@ def test_uneven_ranks_keep_equal_gpu_bytes(monkeypatch):
     # 16 experts x 4.5 MiB = 72 MiB, minus 8 MiB: 64 MiB of experts on either.
     assert abs(gpu_bytes[0] - gpu_bytes[1]) <= 5 * mib
     assert abs(gpu_bytes[1] - 64 * mib) <= 5 * mib
+
+
+def test_pending_host_memory_is_registered_hottest_first(monkeypatch):
+    from vllm.model_executor.layers.fused_moe import expert_banks as eb
+
+    touched = []
+    real_zero = torch.Tensor.zero_
+    a = eb.empty_pinned((3, 8), torch.uint8, row_heat=[1, 9, 0])
+    b = eb.empty_pinned((2, 8), torch.uint8, row_heat=[5, 7])
+    ids = {a.data_ptr(): "a", b.data_ptr(): "b"}
+
+    def zero(t):
+        base = t.untyped_storage().data_ptr()
+        touched.append((ids.get(base), (t.data_ptr() - base) // 8))
+        return real_zero(t)
+
+    monkeypatch.setattr(torch.Tensor, "zero_", zero)
+    assert not a.is_pinned()
+    eb.place_pending_host_memory()
+    assert touched == [("a", 1), ("b", 1), ("b", 0), ("a", 0), ("a", 2)]
+    assert a.is_pinned() and b.is_pinned() and not eb._pending
+
+
+def test_balanced_split_equalizes_host_traffic(monkeypatch, tmp_path):
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.config.offload import OffloadConfig, UVAOffloadConfig
+
+    rankings = tmp_path / "counts.json"
+    counts = [i * i for i in range(64)]  # skewed: low ids cold
+    rankings.write_text(json.dumps(_counts_file({"0": counts, "1": counts})))
+    monkeypatch.setattr(expert_banks, "moe_layer_indices", lambda: (0, 1))
+    expert_banks._host_expert_plan.cache_clear()
+    expert_banks._balanced_split.cache_clear()
+    mib = 1 << 20
+    config = VllmConfig(offload_config=OffloadConfig(uva=UVAOffloadConfig(
+        moe_expert_rankings=str(rankings), moe_expert_offload_gb=40 * 9 / 2 / 1024,
+        moe_expert_min_gpu=8)))  # fmt: skip
+    with set_current_vllm_config(config):
+        wide, narrow = (
+            expert_banks.plan_host_experts_balanced(
+                0, 64, 9 * mib // 2, 5 * mib, 4 * mib, 2, 4, is_wide
+            )
+            for is_wide in (True, False)
+        )
+    expert_banks._host_expert_plan.cache_clear()
+    expert_banks._balanced_split.cache_clear()
+    # Same host bytes as the average plan, fewer experts on the wide ranks,
+    # and nearly the same host bytes read per token.
+    assert len(wide) < len(narrow)
+    traffic = [b * sum(counts[e] for e in s) for b, s in ((5, wide), (4, narrow))]
+    assert abs(traffic[0] - traffic[1]) <= 0.1 * max(traffic)
+    assert abs(2 * 5 * len(wide) + 2 * 4 * len(narrow) - 4 * 4.5 * 20) <= 5
