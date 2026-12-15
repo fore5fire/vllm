@@ -77,7 +77,7 @@ def load_rank(
     method = exl3.Exl3MoEMethod.__new__(exl3.Exl3MoEMethod)
     method.moe = moe
     method.codebook = codebook
-    method.banks, method._layout, method._host = [], None, {}
+    method.banks, method._layout, method._host = [], None, exl3.HostStaging()
     layer = torch.nn.Module()
     layer.layer_name = "model.layers.3.ffn.experts"
     layer.swiglu_limit = LIMIT
@@ -188,3 +188,11 @@ def test_cuda_graph_replay_matches_eager():
         eager = method.apply(layer, x, w, ids, None, None)
         torch.accelerator.synchronize()
         assert torch.equal(out, eager)
+
+
+def test_reload_is_refused():
+    experts = random_experts(4, HIDDEN, INTER, seed=5)
+    method = load_rank(experts, 2, 0, "mul1", host_experts=[1])
+    layer = torch.nn.Module()
+    with pytest.raises(RuntimeError, match="not supported"):
+        method.process_weights_after_loading(layer)

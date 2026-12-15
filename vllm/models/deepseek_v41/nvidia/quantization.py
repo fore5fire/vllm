@@ -31,6 +31,7 @@ from vllm.model_executor.layers.fused_moe.expert_banks import (
     BankLayout,
     ExpertBank,
     ExpertBanks,
+    HostStaging,
     empty_pinned,
     expert_map_of,
     host_bank_from_cpu,
@@ -453,7 +454,13 @@ class MarlinMxfp4MoEMethod(Mxfp4MoEMethod):
                 params_dtype,
                 **extra_weight_attrs,
             )
-        host_params: dict[str, torch.nn.Parameter] = {}
+        staging = HostStaging()
+        # Padding columns (the intermediate size rounded up for Marlin) are
+        # never written by the loader and must read as zero.
+        padded = (
+            intermediate_size_per_partition != self.moe.intermediate_size_per_partition
+        )
+        host_device = "meta" if device.type == "meta" else "cpu"
         for name in _EXPERT_PARAMS:
             meta = getattr(layer, name)
             assert meta.shape[0] == num_experts
@@ -463,21 +470,24 @@ class MarlinMxfp4MoEMethod(Mxfp4MoEMethod):
                 ),
                 requires_grad=False,
             )
-            # Checkpoint layout, read once by the Marlin repack: plain pages.
-            host = torch.nn.Parameter(
-                torch.zeros(
-                    (layout.num_host, *meta.shape[1:]), dtype=meta.dtype, device="cpu"
-                ),
-                requires_grad=False,
+            # Checkpoint layout, read once by the Marlin repack: plain pages,
+            # touched only by the loader.
+            host = torch.empty(
+                (layout.num_host, *meta.shape[1:]), dtype=meta.dtype, device=host_device
             )
+            if padded and host_device == "cpu":
+                host.zero_()
             # The loader attributes (weight_loader, quant_method, ...).
             gpu.__dict__.update(meta.__dict__)
-            host.__dict__.update(meta.__dict__)
-            gpu.weight_loader = _bank_weight_loader(meta.weight_loader, host, layout)
+            # The host tensor itself goes to a parameter object the loader
+            # can be called with; only `staging` refers to its memory.
+            gpu.weight_loader = _bank_weight_loader(
+                meta.weight_loader, meta.__dict__, staging, name, layout
+            )
             layer.register_parameter(name, gpu)
-            host_params[name] = host
+            staging.tensors[name] = host
         self._bank_layout = layout
-        self._bank_host_params = host_params
+        self._bank_host_params = staging
         # Read now: the vLLM config context is not guaranteed after loading.
         self._bank_stage_tokens = (
             get_current_vllm_config().offload_config.uva.moe_expert_stage_tokens
@@ -519,6 +529,8 @@ class MarlinMxfp4MoEMethod(Mxfp4MoEMethod):
         layout: BankLayout | None = getattr(self, "_bank_layout", None)
         if layout is None:
             return super().process_weights_after_loading(layer)
+        # The kernel and captured CUDA graphs keep reading the first banks.
+        self._bank_host_params.check_loading()
         # The layer's parameters are the GPU bank: convert them as the whole
         # layer would be, against its expert count.
         self.num_experts = layout.num_gpu
@@ -528,7 +540,9 @@ class MarlinMxfp4MoEMethod(Mxfp4MoEMethod):
             self.num_experts = layout.num_experts
         device = layer.w13_weight.device
         host = self._repack_host_experts(layer, device)
-        self._bank_host_params = {}
+        # Free the checkpoint-layout copy now, layer by layer: replace_parameter
+        # keeps the loaders (and so anything they reach) for reloads.
+        self._bank_host_params.release()
         gpu_ids = torch.tensor(layout.gpu_experts, dtype=torch.long, device=device)
         gpu = ExpertBank(
             {
@@ -558,7 +572,7 @@ class MarlinMxfp4MoEMethod(Mxfp4MoEMethod):
             prepare_moe_mxfp4_layer_for_marlin,
         )
 
-        raw = self._bank_host_params
+        raw = self._bank_host_params.tensors
         names = _EXPERT_PARAMS
         bank_names = ("w13", "w2", "w13_scale", "w2_scale")
         num_host = raw["w13_weight"].shape[0]
@@ -578,10 +592,16 @@ class MarlinMxfp4MoEMethod(Mxfp4MoEMethod):
 
 
 def _bank_weight_loader(
-    loader: Callable[..., Any], host: torch.nn.Parameter, layout: BankLayout
+    loader: Callable[..., Any],
+    attrs: dict[str, Any],
+    staging: HostStaging,
+    name: str,
+    layout: BankLayout,
 ) -> Callable[..., Any]:
     """`loader` with each expert redirected to its bank: the GPU parameter it
-    is called with or `host`, at the expert's index there."""
+    is called with, or the host tensor `staging` holds under `name` (wrapped
+    in a parameter carrying the loader attributes `attrs`), at the expert's
+    index there."""
 
     def bank_loader(
         param: torch.nn.Parameter,
@@ -591,8 +611,15 @@ def _bank_weight_loader(
         expert_id: int,
         return_success: bool = False,
     ):
+        if expert_id is None or not 0 <= expert_id < layout.num_experts:
+            raise ValueError(
+                f"{weight_name}: expert banks load one expert at a time, got "
+                f"expert {expert_id} of a tensor of shape {tuple(loaded_weight.shape)}"
+            )
         index = layout.gpu_index[expert_id]
         if index < 0:
+            host = torch.nn.Parameter(staging.get(name), requires_grad=False)
+            host.__dict__.update(attrs)
             param, index = host, layout.host_index[expert_id]
         return loader(
             param,

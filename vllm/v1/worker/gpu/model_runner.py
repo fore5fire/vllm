@@ -484,6 +484,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.route_counter = maybe_create_route_counter(
             self.vllm_config, counted, self.device
         )
+        if self.vllm_config.offload_config.uva.moe_expert_offload_gb > 0 and not any(
+            getattr(module, "expert_banks", None) is not None
+            for module in self.model.modules()
+        ):
+            raise ValueError(
+                "moe_expert_offload_gb is set, but no MoE layer of this model "
+                "keeps routed experts in host memory: per-expert placement "
+                "supports DeepSeek-V4.1's Marlin MXFP4 and EXL3 experts only."
+            )
         self.model_memory_usage = m.consumed_memory
         logger.info(
             "Model loading took %s GiB memory and %.6f seconds",
@@ -1987,7 +1996,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_reqs = len(scheduler_output.num_scheduled_tokens)
         num_toks = scheduler_output.total_num_scheduled_tokens
         max_query_len: int | None = max(scheduler_output.num_scheduled_tokens.values())
-        if self.route_counter is not None and not dummy_run:
+        if self.route_counter is not None and dummy_run:
+            self.route_counter.discard_step()
+        elif self.route_counter is not None:
             num_spec = (
                 self.speculative_config.num_speculative_tokens
                 if self.speculative_config is not None

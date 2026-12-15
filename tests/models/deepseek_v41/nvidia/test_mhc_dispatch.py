@@ -151,14 +151,12 @@ def test_supports_ampere_all_reduce_over_pcie(monkeypatch, p2p):
     """With VLLM_DSV41_AMPERE_PCIE_PEERS, GPUs that vLLM's custom all-reduce
     turned off for (not all NVLink-connected) take the two-shot kernel when
     every rank has P2P access."""
-    from vllm.distributed.device_communicators import custom_all_reduce
     from vllm.models.deepseek_v41.nvidia.specialized_decode import ampere
 
     monkeypatch.setenv("VLLM_DSV41_AMPERE_PCIE_PEERS", "1")
     monkeypatch.setattr(ampere, "_pcie_peers", None)
-    monkeypatch.setattr(custom_all_reduce, "_can_p2p", lambda rank, world: p2p)
-    # The agreement over the group: one rank here.
-    monkeypatch.setattr(torch.distributed, "all_reduce", lambda t, op, group: None)
+    # The store self-test needs real peers; its answer is what is tested.
+    monkeypatch.setattr(ampere, "_peer_stores_arrive", lambda group: p2p)
     monkeypatch.setattr(
         mhc,
         "current_platform",

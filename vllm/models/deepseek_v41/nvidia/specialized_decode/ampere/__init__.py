@@ -96,22 +96,72 @@ def tp_peer_collectives(group: "GroupCoordinator") -> bool:
     if not envs.VLLM_DSV41_AMPERE_PCIE_PEERS or group.world_size < 2:
         return False
     if _pcie_peers is None:
-        from vllm.distributed.device_communicators.custom_all_reduce import (
-            _can_p2p,
-        )
-
-        local = torch.tensor([int(_can_p2p(group.rank_in_group, group.world_size))])
-        torch.distributed.all_reduce(
-            local, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group
-        )
-        _pcie_peers = bool(local.item())
+        # Not vLLM's P2P check: it is cached in a file across boots, and this
+        # host has dropped P2P writes before (IOMMU translation). The Lamport
+        # kernels spin until stores arrive, so test the stores themselves.
+        _pcie_peers = _peer_stores_arrive(group)
         from vllm.logger import init_logger
 
         init_logger(__name__).info(
             "DSV4.1 SM80: peer-mapped collectives over PCIe P2P %s.",
-            "enabled" if _pcie_peers else "unavailable (some ranks lack P2P access)",
+            "enabled"
+            if _pcie_peers
+            else "off: stores to a peer did not arrive (NCCL instead)",
         )
     return _pcie_peers
+
+
+def _peer_stores_arrive(group: "GroupCoordinator", words: int = 1 << 20) -> bool:
+    """Whether kernel stores from every rank into every peer's symmetric
+    memory, the mapping the Lamport kernels write through, arrive intact.
+    Collective over the TP group; every rank returns the same answer."""
+    import torch.distributed._symmetric_memory as symm_mem
+
+    world, rank = group.world_size, group.rank_in_group
+    indices: list[int | None] = [None] * world
+    torch.distributed.all_gather_object(
+        indices, group.device.index, group=group.cpu_group
+    )
+
+    def agree(ok: bool) -> bool:
+        flag = torch.tensor([int(ok)])
+        torch.distributed.all_reduce(
+            flag, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group
+        )
+        return bool(flag.item())
+
+    access = all(
+        torch.cuda.can_device_access_peer(group.device.index, indices[peer])
+        for peer in range(world)
+        if peer != rank
+    )
+    if not agree(access):
+        return False
+    buffer = symm_mem.empty(world * words, dtype=torch.int32, device=group.device)
+    buffer.fill_(-1)
+    handle = symm_mem.rendezvous(buffer, group.device_group)
+    torch.accelerator.synchronize()
+    torch.distributed.barrier(group=group.cpu_group)
+
+    def pattern(source: int) -> torch.Tensor:
+        values = torch.arange(words, dtype=torch.int32, device=group.device)
+        return values * 7919 + source
+
+    mine = pattern(rank)
+    for peer in range(world):
+        if peer != rank:
+            remote = handle.get_buffer(peer, (world * words,), torch.int32)
+            # An elementwise kernel: SM stores over the link, as the
+            # collectives issue them (a copy could use the copy engine).
+            torch.add(mine, 0, out=remote[rank * words : (rank + 1) * words])
+    torch.accelerator.synchronize()
+    torch.distributed.barrier(group=group.cpu_group)
+    ok = all(
+        torch.equal(buffer[peer * words : (peer + 1) * words], pattern(peer))
+        for peer in range(world)
+        if peer != rank
+    )
+    return agree(ok)
 
 
 def indexer_uses_fp4(vllm_config: VllmConfig) -> bool:

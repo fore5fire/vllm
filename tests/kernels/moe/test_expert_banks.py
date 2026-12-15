@@ -90,15 +90,97 @@ def test_uniform_host_experts_spreads_over_layers():
     assert uniform_host_experts([], 8, 4, min_gpu=1) == {}
 
 
+def _counts_file(layers, decode=None):
+    return {
+        "format": ROUTE_COUNTS_FORMAT,
+        "num_experts": max(len(r) for r in layers.values()),
+        "top_k": 2,
+        "layers": layers,
+        "decode_layers": decode or {k: [0] * len(v) for k, v in layers.items()},
+    }
+
+
+def test_rankings_are_validated(tmp_path):
+    from vllm.model_executor.layers.fused_moe.expert_banks import (
+        check_route_counts,
+    )
+
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"layers": {"0": [1, 2]}}))
+    with pytest.raises(ValueError, match="not a routed-expert counts file"):
+        load_route_counts(str(bad))
+    counts = {0: [1, 2, 3, 4], 1: [1, 2, 3]}
+    with pytest.raises(ValueError, match="no counts for MoE layers \\[2\\]"):
+        check_route_counts(counts, (0, 1, 2), 4, "f")
+    with pytest.raises(ValueError, match="counts \\{1: 3\\} experts"):
+        check_route_counts(counts, (0, 1), 4, "f")
+    assert check_route_counts({0: [1, 2], 5: [0]}, (0,), 2, "f") == {0: [1, 2]}
+
+
+def test_zero_ties_spread_over_layers():
+    counts = {0: [0, 0, 0, 5], 1: [0, 0, 0, 5], 2: [0, 0, 0, 5]}
+    # Six of nine never-routed pairs: two from every layer, not 0's and 1's.
+    assert select_host_experts(counts, num_host=6, min_gpu=1) == {
+        0: [0, 1],
+        1: [0, 1],
+        2: [0, 1],
+    }
+
+
+def test_offload_beyond_min_gpu_is_an_error(monkeypatch, tmp_path):
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.config.offload import OffloadConfig, UVAOffloadConfig
+
+    monkeypatch.setattr(expert_banks, "moe_layer_indices", lambda: (0,))
+    expert_banks._host_expert_plan.cache_clear()
+    config = VllmConfig(
+        offload_config=OffloadConfig(
+            uva=UVAOffloadConfig(moe_expert_offload_gb=4 / 1024, moe_expert_min_gpu=2)
+        )
+    )
+    with (
+        set_current_vllm_config(config),
+        pytest.raises(ValueError, match="leaves room for 2"),
+    ):
+        expert_banks.plan_host_experts(0, 4, 1 << 20)
+    expert_banks._host_expert_plan.cache_clear()
+
+
+def test_rank_by_decode_counts(monkeypatch, tmp_path):
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.config.offload import OffloadConfig, UVAOffloadConfig
+
+    rankings = tmp_path / "counts.json"
+    # Expert 0 is cold overall but hot in decode steps.
+    rankings.write_text(json.dumps(_counts_file(
+        {"0": [1, 50, 60, 70]}, decode={"0": [40, 2, 3, 4]}
+    )))  # fmt: skip
+    monkeypatch.setattr(expert_banks, "moe_layer_indices", lambda: (0,))
+    for stage, rank_decode, expected in (
+        (0, None, [0]),
+        (64, None, [1]),
+        (0, True, [1]),
+        (64, False, [0]),
+    ):
+        expert_banks._host_expert_plan.cache_clear()
+        config = VllmConfig(offload_config=OffloadConfig(uva=UVAOffloadConfig(
+            moe_expert_rankings=str(rankings), moe_expert_offload_gb=1 / 1024,
+            moe_expert_min_gpu=1, moe_expert_stage_tokens=stage,
+            moe_expert_rank_decode=rank_decode)))  # fmt: skip
+        with set_current_vllm_config(config):
+            assert expert_banks.plan_host_experts(0, 4, 1 << 20) == expected
+    expert_banks._host_expert_plan.cache_clear()
+
+
 def test_plan_host_experts_skips_draft_layers(monkeypatch, tmp_path):
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.config.offload import OffloadConfig, UVAOffloadConfig
 
     rankings = tmp_path / "counts.json"
     # Layer 3 is a draft layer: its (zero) counts must not attract the budget.
-    rankings.write_text(
-        json.dumps({"layers": {"0": [9, 1, 8, 7], "1": [6, 5, 2, 9], "3": [0, 0]}})
-    )
+    rankings.write_text(json.dumps(_counts_file(
+        {"0": [9, 1, 8, 7], "1": [6, 5, 2, 9], "3": [0, 0]}
+    )))  # fmt: skip
     monkeypatch.setattr(expert_banks, "moe_layer_indices", lambda: (0, 1))
     expert_banks._host_expert_plan.cache_clear()
     expert_bytes = 1 << 20
@@ -185,12 +267,47 @@ def test_route_counts_skip_padding_rows():
     assert counter.counts[0, 1].tolist() == [0, 0, 0, 0]
 
 
-def test_route_counts_drop_warmup():
+def test_route_counts_drop_warmup_and_dummy_steps():
     counter = RouteCounter({0: 2}, top_k=1, device=torch.device("cpu"), write=False)
-    counter.sink(0).record(torch.tensor([[1], [1]]))  # warmup / capture
+    counter.sink(0).record(torch.tensor([[1], [1]]))  # profiling / capture
     counter.begin_step(decode_only=True)
     counter.sink(0).record(torch.tensor([[0]]))
-    assert counter.counts[0].tolist() == [[0, 0], [1, 0]]
+    counter.discard_step()  # a dummy forward while serving
+    counter.sink(0).record(torch.tensor([[1]]))
+    counter.begin_step(decode_only=False)
+    counter.sink(0).record(torch.tensor([[1]]))
+    data = counter.to_json()
+    assert data["layers"] == {"0": [1, 1]} and data["decode_layers"] == {"0": [1, 0]}
+
+
+def test_route_counts_continue_from_existing_file(tmp_path):
+    path = tmp_path / "counts.json"
+    first = RouteCounter({0: 2, 3: 1}, top_k=1, device=torch.device("cpu"),
+                         path=str(path))  # fmt: skip
+    first.begin_step(decode_only=True)
+    first.sink(0).record(torch.tensor([[1]]))
+    first.begin_step(decode_only=False)
+    first.sink(0).record(torch.tensor([[0], [1]]))
+    first.write()
+    second = RouteCounter({0: 2, 3: 1}, top_k=1, device=torch.device("cpu"),
+                          path=str(path))  # fmt: skip
+    second.begin_step(decode_only=True)
+    second.sink(0).record(torch.tensor([[0]]))
+    second.write()
+    with open(path) as f:
+        data = json.load(f)
+    assert data["layers"]["0"] == [2, 2] and data["decode_layers"]["0"] == [1, 1]
+    # Another model's file is not overwritten.
+    with pytest.raises(ValueError, match="not written for this model"):
+        RouteCounter({0: 4}, top_k=1, device=torch.device("cpu"), path=str(path))
+
+
+def test_route_counts_write_errors_do_not_raise(tmp_path):
+    counter = RouteCounter({0: 2}, top_k=1, device=torch.device("cpu"),
+                           path=str(tmp_path / "missing" / "counts.json"))  # fmt: skip
+    counter.begin_step(decode_only=False)
+    counter.write()
+    counter.write()
 
 
 def test_split_expert_banks_partitions_experts():
@@ -424,10 +541,80 @@ def test_two_banks_in_cuda_graph():
 
 def test_route_counts_suppressed_steps_are_dropped():
     counter = RouteCounter({0: 2}, top_k=1, device=torch.device("cpu"), write=False)
+    counter.begin_step(decode_only=False)
     with counter.suppress():
         # Warmup steps look like serving steps to the runner.
         counter.begin_step(decode_only=False)
         counter.sink(0).record(torch.tensor([[1], [1]]))
     counter.begin_step(decode_only=False)
     counter.sink(0).record(torch.tensor([[0]]))
-    assert counter.counts[0].tolist() == [[1, 0], [0, 0]]
+    assert counter.to_json()["layers"] == {"0": [1, 0]}
+
+
+def test_host_staging_release_frees_memory_reachable_elsewhere():
+    from vllm.model_executor.layers.fused_moe.expert_banks import HostStaging
+
+    staging = HostStaging()
+    staging.tensors["w13"] = torch.empty(1 << 20, dtype=torch.uint8)
+    # A loader-style closure that outlives loading keeps a reference.
+    kept = staging.get("w13")
+    assert kept.untyped_storage().nbytes() == 1 << 20
+    staging.release()
+    assert kept.untyped_storage().nbytes() == 0
+    with pytest.raises(RuntimeError, match="not supported"):
+        staging.get("w13")
+    with pytest.raises(RuntimeError, match="not supported"):
+        staging.check_loading()
+
+
+@pytest.mark.skipif(not _HAS_MARLIN_CUDA, reason="needs CUDA sm80+")
+def test_route_counts_in_cuda_graph_follow_phase():
+    counter = RouteCounter({0: 4}, top_k=2, device=torch.device("cuda"), write=False)
+    ids = torch.zeros(3, 2, dtype=torch.int32, device="cuda")
+    sink = counter.sink(0)
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        sink.record(ids)  # warmup, discarded
+    torch.cuda.current_stream().wait_stream(stream)
+    with torch.cuda.graph(graph):
+        sink.record(ids)
+    ids.copy_(torch.tensor([[0, 1], [1, 2], [3, 3]]))
+    counter.begin_step(decode_only=True)
+    graph.replay()
+    counter.discard_step()
+    graph.replay()
+    counter.begin_step(decode_only=False)
+    graph.replay()
+    data = counter.to_json()
+    assert data["decode_layers"] == {"0": [1, 2, 1, 2]}
+    assert data["layers"] == {"0": [2, 4, 2, 4]}
+
+
+@pytest.mark.skipif(not _HAS_MARLIN_CUDA, reason="needs CUDA sm80+")
+def test_empty_pinned_stays_registered_while_a_view_lives(monkeypatch):
+    import gc
+
+    calls = []
+    cudart = torch.cuda.cudart()
+
+    class Recording:
+        def __getattr__(self, name):
+            return getattr(cudart, name)
+
+        def cudaHostUnregister(self, ptr):
+            calls.append(ptr)
+            return cudart.cudaHostUnregister(ptr)
+
+    monkeypatch.setattr(torch.cuda, "cudart", lambda: Recording())
+    base = empty_pinned((1 << 20,), torch.uint8)
+    gc.collect()
+    assert base.is_pinned() and not calls
+    view = base[4096:]
+    del base
+    gc.collect()
+    assert view.is_pinned() and not calls
+    del view
+    gc.collect()
+    assert len(calls) == 1

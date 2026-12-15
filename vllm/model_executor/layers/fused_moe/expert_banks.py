@@ -75,6 +75,46 @@ def _accelerator_view(cpu_tensor: torch.Tensor) -> torch.Tensor:
     return get_accelerator_view_from_cpu_tensor(cpu_tensor)
 
 
+class HostStaging:
+    """A layer's host experts in checkpoint layout while its weights load.
+
+    The weight loaders reach these tensors only through this holder, and
+    `release()` frees their memory once the experts are converted into their
+    bank: the loaders themselves outlive loading (vLLM keeps them on the
+    parameters for reloads), so a tensor they held directly would stay
+    allocated next to its converted copy. Banks are built once: a reload,
+    which would have to write memory captured CUDA graphs still read, is
+    refused.
+    """
+
+    def __init__(self) -> None:
+        self.tensors: dict[str, torch.Tensor] = {}
+        self.released = False
+
+    def check_loading(self) -> None:
+        if self.released:
+            raise RuntimeError(
+                "Reloading the weights of a MoE layer whose routed experts are "
+                "split between GPU and host memory (moe_expert_offload_gb) is "
+                "not supported; restart the server instead."
+            )
+
+    def get(self, name: str) -> torch.Tensor:
+        self.check_loading()
+        return self.tensors[name]
+
+    def release(self, free: bool = True) -> None:
+        """End loading. With `free`, also free the staged memory, where some
+        other reference to the tensors remains too; without, the tensors
+        live on as the host bank itself."""
+        if free:
+            for tensor in self.tensors.values():
+                if tensor.device.type == "cpu":
+                    tensor.untyped_storage().resize_(0)
+        self.tensors.clear()
+        self.released = True
+
+
 # ---------------------------------------------------------------------------
 # Banks
 
@@ -212,12 +252,23 @@ def split_expert_banks(
 # Placement
 
 
-def load_route_counts(path: str) -> dict[int, list[int]]:
+def load_route_counts(path: str, decode: bool = False) -> dict[int, list[int]]:
     """Per-layer routed-expert selection counts from a
-    `moe_route_counts_path` file."""
+    `moe_route_counts_path` file: of all steps, or with `decode` of decode
+    steps only."""
+    from vllm.model_executor.layers.fused_moe.route_counts import (
+        ROUTE_COUNTS_FORMAT,
+    )
+
     with open(path) as f:
         data = json.load(f)
-    return {int(layer): list(row) for layer, row in data["layers"].items()}
+    if data.get("format") != ROUTE_COUNTS_FORMAT:
+        raise ValueError(
+            f"{path} is not a routed-expert counts file (format "
+            f"{data.get('format')!r}, expected {ROUTE_COUNTS_FORMAT!r})"
+        )
+    key = "decode_layers" if decode else "layers"
+    return {int(layer): list(row) for layer, row in data[key].items()}
 
 
 def select_host_experts(
@@ -227,17 +278,21 @@ def select_host_experts(
     least `min_gpu` experts of every layer on the GPU.
 
     Raw counts compare across layers because every token selects the same
-    number of experts in every layer. Ties go to the lower layer, then the
-    lower expert, so every TP rank derives the same placement.
+    number of experts in every layer. Equal counts (above all the zeros of a
+    short counting run) are taken round-robin over the layers, an expert of
+    each in turn, rather than emptying the lowest layers first; the order is
+    deterministic, so every TP rank derives the same placement.
     """
     pairs = sorted(
-        (count, layer, expert)
+        (count, position, layer, expert)
         for layer, row in counts.items()
-        for expert, count in enumerate(row)
+        for position, (count, expert) in enumerate(
+            sorted((c, e) for e, c in enumerate(row))
+        )
     )
     room = {layer: max(0, len(row) - min_gpu) for layer, row in counts.items()}
     chosen: dict[int, list[int]] = {}
-    for _, layer, expert in pairs:
+    for _, _, layer, expert in pairs:
         if num_host <= 0:
             break
         if room[layer] > 0:
@@ -265,6 +320,34 @@ def uniform_host_experts(
     return plan
 
 
+def check_route_counts(
+    counts: Mapping[int, Sequence[int]],
+    moe_layers: Sequence[int],
+    num_experts: int,
+    path: str,
+) -> dict[int, Sequence[int]]:
+    """The counts of `moe_layers`, which must all be there with `num_experts`
+    entries: a file from another model or another checkpoint layout would
+    place experts that do not exist or leave layers out silently."""
+    missing = [layer for layer in moe_layers if layer not in counts]
+    if missing:
+        raise ValueError(
+            f"{path} has no counts for MoE layers {missing}: it was not written "
+            "by this model"
+        )
+    wrong = {
+        layer: len(counts[layer])
+        for layer in moe_layers
+        if len(counts[layer]) != num_experts
+    }
+    if wrong:
+        raise ValueError(
+            f"{path} counts {wrong} experts for layers {sorted(wrong)}, the "
+            f"model has {num_experts}"
+        )
+    return {layer: counts[layer] for layer in moe_layers}
+
+
 @functools.cache
 def _host_expert_plan(
     path: str | None,
@@ -273,22 +356,31 @@ def _host_expert_plan(
     expert_bytes: int,
     moe_layers: tuple[int, ...],
     num_experts: int,
+    decode: bool = False,
 ) -> dict[int, list[int]]:
     if path is None:
         plan = uniform_host_experts(moe_layers, num_experts, num_host, min_gpu)
         source = "no moe_expert_rankings: the highest expert ids of every layer"
         host_share = None
     else:
-        counts = {
-            layer: row
-            for layer, row in load_route_counts(path).items()
-            if layer in moe_layers
-        }
+        counts = check_route_counts(
+            load_route_counts(path, decode=decode), moe_layers, num_experts, path
+        )
+        zeros = sum(c == 0 for row in counts.values() for c in row)
+        if zeros:
+            logger.warning(
+                "%d of the %d (layer, expert) pairs in %s were never routed%s; "
+                "their order among themselves is arbitrary.",
+                zeros,
+                len(counts) * num_experts,
+                path,
+                " in decode steps" if decode else "",
+            )
         plan = select_host_experts(counts, num_host, min_gpu)
         total = sum(sum(row) for row in counts.values())
         host_share = sum(counts[layer][e] for layer, es in plan.items() for e in es)
         host_share = 100 * host_share / max(total, 1)
-        source = path
+        source = f"{path} ({'decode steps' if decode else 'all steps'})"
     placed = sum(len(v) for v in plan.values())
     sizes = [len(v) for v in plan.values()] or [0]
     logger.info(
@@ -306,11 +398,11 @@ def _host_expert_plan(
         source,
     )
     if placed < num_host:
-        logger.warning(
-            "moe_expert_offload_gb asks for %d host-resident experts, but "
-            "moe_expert_min_gpu leaves room for %d.",
-            num_host,
-            placed,
+        # The GPU would have to hold what was meant to be on the host.
+        raise ValueError(
+            f"moe_expert_offload_gb asks for {num_host} host-resident experts, "
+            f"but moe_expert_min_gpu leaves room for {placed}; lower "
+            "moe_expert_offload_gb or moe_expert_min_gpu."
         )
     return plan
 
@@ -344,6 +436,11 @@ def plan_host_experts(
     if layer_index not in moe_layers:
         return []
     num_host = int(uva.moe_expert_offload_gb * (1 << 30)) // expert_bytes
+    decode = uva.moe_expert_rank_decode
+    if decode is None:
+        # Staged prefill steps read the host experts once per layer: only
+        # decode-step routing costs interconnect reads per token.
+        decode = uva.moe_expert_stage_tokens > 0
     plan = _host_expert_plan(
         uva.moe_expert_rankings,
         num_host,
@@ -351,6 +448,7 @@ def plan_host_experts(
         expert_bytes,
         moe_layers,
         num_experts,
+        decode,
     )
     host = plan.get(layer_index, [])
     if host and max(host) >= num_experts:

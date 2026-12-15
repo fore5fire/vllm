@@ -25,9 +25,12 @@ logger = init_logger(__name__)
 
 ROUTE_COUNTS_FORMAT = "vllm-moe-route-counts"
 
-# Second index of RouteCounter.counts.
+# Second index of RouteCounter.counts: steps with prefill, decode-only steps,
+# and routes not to count (warmup, dummy steps).
 _MIXED_STEPS = 0
 _DECODE_STEPS = 1
+_DISCARD = 2
+_PHASES = 3
 
 
 class RouteCountSink:
@@ -35,7 +38,7 @@ class RouteCountSink:
     logical top-k expert ids of every forward."""
 
     def __init__(self, counts: torch.Tensor, phase_offset: torch.Tensor):
-        # [2 * row_width]: mixed steps, then decode-only steps.
+        # [3 * row_width]: mixed steps, decode-only steps, discarded.
         self.counts = counts
         self.phase_offset = phase_offset
 
@@ -64,7 +67,9 @@ class RouteCounter:
         write: bool = True,
     ):
         """`layer_experts`: number of routed experts of each counted layer
-        (draft layers may have fewer than the target's)."""
+        (draft layers may have fewer than the target's). An existing file at
+        `path` written for the same layers is counted on from, so restarts
+        accumulate instead of starting over."""
         self.layer_experts = dict(sorted(layer_experts.items()))
         self.layer_ids = list(self.layer_experts)
         self.num_experts = max(self.layer_experts.values(), default=0)
@@ -74,15 +79,49 @@ class RouteCounter:
         self.should_write = write and path is not None
         num_rows = max(self.layer_ids) + 1 if self.layer_ids else 0
         self.counts = torch.zeros(
-            (num_rows, 2, self.num_experts), dtype=torch.int64, device=device
+            (num_rows, _PHASES, self.num_experts), dtype=torch.int64, device=device
         )
-        # Offset added to expert ids, selecting the decode-only or mixed half
-        # of a layer's counts; written between steps, read by captured graphs.
-        self.phase_offset = torch.zeros((), dtype=torch.int64, device=device)
-        self._decode_only = False
-        self._started = False
+        # Offset added to expert ids, selecting a layer's mixed, decode-only
+        # or discarded counts; written between steps, read by captured graphs.
+        # Until serving starts (profiling, capture, warmup) routes are discarded.
+        self.phase_offset = torch.full(
+            (), _DISCARD * self.num_experts, dtype=torch.int64, device=device
+        )
+        self._phase = _DISCARD
         self._suppressed = False
+        self._write_failed = False
         self._last_write = time.monotonic()
+        self.base = torch.zeros((num_rows, 2, self.num_experts), dtype=torch.int64)
+        if path is not None and os.path.exists(path):
+            self._seed(path)
+
+    def _seed(self, path: str) -> None:
+        with open(path) as f:
+            data = json.load(f)
+        expected = {str(i): n for i, n in self.layer_experts.items()}
+        found = {k: len(v) for k, v in data.get("layers", {}).items()}
+        if (
+            data.get("format") != ROUTE_COUNTS_FORMAT
+            or data.get("top_k") != self.top_k
+            or found != expected
+            or {k: len(v) for k, v in data.get("decode_layers", {}).items()} != expected
+        ):
+            raise ValueError(
+                f"{path} exists but was not written for this model's MoE layers; "
+                "move it away or choose another moe_route_counts_path."
+            )
+        for key, row in data["layers"].items():
+            decode = data["decode_layers"][key]
+            n = len(row)
+            self.base[int(key), _DECODE_STEPS, :n] = torch.tensor(decode)
+            self.base[int(key), _MIXED_STEPS, :n] = torch.tensor(row) - torch.tensor(
+                decode
+            )
+        logger.info(
+            "Routed-expert counts continue from %s (%d tokens)",
+            path,
+            data.get("num_tokens", 0),
+        )
 
     def sink(self, layer_id: int) -> RouteCountSink:
         return RouteCountSink(self.counts[layer_id].view(-1), self.phase_offset)
@@ -92,27 +131,31 @@ class RouteCounter:
         """Steps inside are not counted: warmup runs synthetic requests through
         the same path as serving."""
         self._suppressed = True
+        self._set_phase(_DISCARD)
         try:
             yield
         finally:
             self._suppressed = False
 
+    def _set_phase(self, phase: int) -> None:
+        if phase != self._phase:
+            self.phase_offset.fill_(phase * self.num_experts)
+            self._phase = phase
+
+    def discard_step(self) -> None:
+        """Called before a dummy forward (DP padding steps, profiling)."""
+        self._set_phase(_DISCARD)
+
     def begin_step(self, decode_only: bool) -> None:
         """Called before each scheduled (non-dummy) forward."""
         if self._suppressed:
             return
-        if not self._started:
-            # Drop what warmup, profiling and graph capture routed.
-            self.counts.zero_()
-            self._started = True
-        if decode_only != self._decode_only:
-            self.phase_offset.fill_(self.num_experts if decode_only else 0)
-            self._decode_only = decode_only
+        self._set_phase(_DECODE_STEPS if decode_only else _MIXED_STEPS)
         if self.should_write and time.monotonic() - self._last_write >= self.interval_s:
             self.write()
 
     def to_json(self) -> dict:
-        counts = self.counts.cpu()
+        counts = self.counts[:, :2].cpu() + self.base
         decode = {
             str(i): counts[i, _DECODE_STEPS, :n].tolist()
             for i, n in self.layer_experts.items()
@@ -140,14 +183,21 @@ class RouteCounter:
 
     def write(self) -> None:
         self._last_write = time.monotonic()
-        if not self.should_write or not self._started:
+        if not self.should_write:
             return
         assert self.path is not None
         data = self.to_json()
         tmp = f"{self.path}.tmp"
-        with open(tmp, "w") as f:
-            json.dump(data, f)
-        os.replace(tmp, self.path)
+        try:
+            with open(tmp, "w") as f:
+                json.dump(data, f)
+            os.replace(tmp, self.path)
+        except OSError as e:
+            # Counting is a side job: keep serving and try again next time.
+            if not self._write_failed:
+                logger.warning("Cannot write routed-expert counts to %s: %s", tmp, e)
+                self._write_failed = True
+            return
         logger.debug("Wrote routed-expert counts of %d tokens", data["num_tokens"])
 
 

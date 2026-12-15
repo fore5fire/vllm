@@ -46,6 +46,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.expert_banks import (
     BankLayout,
     ExpertBank,
+    HostStaging,
     empty_pinned,
     expert_map_of,
     host_bank_from_cpu,
@@ -122,7 +123,7 @@ class Exl3MoEMethod(FusedMoEMethodBase):
         self.codebook = codebook
         self.banks: list[ExpertBank] = []
         self._layout: BankLayout | None = None
-        self._host: dict[str, torch.Tensor] = {}
+        self._host = HostStaging()
 
     # ------------------------------------------------------------------ weights
 
@@ -180,11 +181,11 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             )
             layer.register_parameter(name, param)
             set_weight_attrs(param, {"weight_loader": self._loader(name)})
-            if layout.num_host:
-                # Loaded in place: the kernel reads the checkpoint layout.
+            if layout.num_host and device.type != "meta":
+                # Loaded in place (every byte is written): the kernel reads
+                # the checkpoint layout.
                 host = empty_pinned((layout.num_host, *shape), dtype)
-                host.zero_()
-                self._host[name] = host
+                self._host.tensors[name] = host
         # Every expert's input scales stay on the GPU (module docstring).
         for name, shape in (
             ("w13_suh", (num_experts, 2, hidden_size)),
@@ -229,10 +230,15 @@ class Exl3MoEMethod(FusedMoEMethodBase):
                     param.data[expert_id, slab].copy_(loaded_weight)
                 return True if return_success else None
             assert self._layout is not None
+            if loaded_weight.dim() > 3 or not 0 <= expert_id < self._layout.num_experts:
+                raise ValueError(
+                    f"{weight_name}: EXL3 experts load one expert at a time"
+                )
             index = self._layout.gpu_index[expert_id]
             target = param.data
             if index < 0:
-                index, target = self._layout.host_index[expert_id], self._host[name]
+                index = self._layout.host_index[expert_id]
+                target = self._host.get(name)
             if kind == "trellis":
                 t0, t1 = i0 // TILE, i1 // TILE
                 if slab is None:
@@ -256,6 +262,8 @@ class Exl3MoEMethod(FusedMoEMethodBase):
         return load
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        # The kernel and captured CUDA graphs keep reading the first banks.
+        self._host.check_loading()
         ops = _ops()
         device = layer.w13_trellis.device
         # Per-device split-k workspace: before any CUDA-graph capture.
@@ -284,13 +292,15 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             ExpertBank(bank_tensors(params), expert_map_of(gpu_ids, layout.num_experts))
         ]
         if layout.num_host:
-            host = bank_tensors(self._host)
+            host = bank_tensors(self._host.tensors)
             self.banks.append(
                 host_bank_from_cpu(
                     host, layout.host_experts, layout.num_experts, device
                 )
             )
-        self._host = {}
+        self._host.release(free=False)
+        if len(self.banks) > 1:
+            layer.expert_banks = tuple(self.banks)
         self.suh13 = layer.w13_suh.data
         self.suh2 = layer.w2_suh.data
         self.codebook_id = CODEBOOKS[self.codebook]

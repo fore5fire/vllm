@@ -598,6 +598,7 @@ class EngineArgs:
     moe_expert_stage_tokens: int = UVAOffloadConfig.moe_expert_stage_tokens
     moe_route_counts_path: str | None = UVAOffloadConfig.moe_route_counts_path
     moe_route_counts_interval_s: float = UVAOffloadConfig.moe_route_counts_interval_s
+    moe_expert_rank_decode: bool | None = UVAOffloadConfig.moe_expert_rank_decode
     offload_group_size: int = PrefetchOffloadConfig.offload_group_size
     offload_num_in_group: int = PrefetchOffloadConfig.offload_num_in_group
     offload_prefetch_step: int = PrefetchOffloadConfig.offload_prefetch_step
@@ -1527,6 +1528,7 @@ class EngineArgs:
             "moe_expert_stage_tokens",
             "moe_route_counts_path",
             "moe_route_counts_interval_s",
+            "moe_expert_rank_decode",
         ):
             offload_group.add_argument(
                 "--" + name.replace("_", "-"), **uva_kwargs[name]
@@ -2988,6 +2990,7 @@ class EngineArgs:
                 moe_expert_stage_tokens=self.moe_expert_stage_tokens,
                 moe_route_counts_path=self.moe_route_counts_path,
                 moe_route_counts_interval_s=self.moe_route_counts_interval_s,
+                moe_expert_rank_decode=self.moe_expert_rank_decode,
             ),
             prefetch=PrefetchOffloadConfig(
                 offload_group_size=self.offload_group_size,

@@ -57,6 +57,12 @@ class UVAOffloadConfig:
     (MTP / DSpark) layers always stay on the GPU. Routed experts placed this
     way must not also match `cpu_offload_params`."""
 
+    moe_expert_rank_decode: bool | None = None
+    """Rank experts by their decode-step counts (`decode_layers` of the
+    counts file) instead of all steps. None: when `moe_expert_stage_tokens`
+    is set, since staged prefill steps read the host experts once per layer
+    and only decode routing then costs interconnect reads per token."""
+
     moe_expert_offload_gb: float = Field(default=0, ge=0)
     """GiB of routed-expert weights (with their scales) per GPU to keep in
     pinned host memory, chosen by `moe_expert_rankings`. Separate from

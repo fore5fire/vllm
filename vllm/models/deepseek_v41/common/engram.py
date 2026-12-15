@@ -2152,6 +2152,16 @@ class Engram(nn.Module):
                     f"{self._checkpoint_prefix!r}"
                 )
             disk_source = (model_dir, f"layers.{match.group(1)}.engram.embed")
+            cg_mode = get_current_vllm_config().compilation_config.cudagraph_mode
+            if cg_mode is not None and cg_mode.has_full_cudagraphs():
+                # Each lookup reads rows on the host, which a full graph capture
+                # cannot hold; breakable piecewise graphs run it eagerly.
+                raise ValueError(
+                    "Engram disk_offload reads rows on the host every step and "
+                    f"cannot run in full CUDA graphs (cudagraph_mode={cg_mode.name})"
+                    "; use --compilation-config "
+                    '\'{"cudagraph_mode": "PIECEWISE"}\' or --enforce-eager.'
+                )
         return ParallelEngramEmbedding(
             layout.num_embeddings[layer_hash_index],
             layout.head_dim,
