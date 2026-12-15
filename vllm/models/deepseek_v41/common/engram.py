@@ -74,6 +74,17 @@ from vllm.utils.platform_utils import is_uva_available
 logger = init_logger(__name__)
 
 
+class _AllIn(dict):
+    """A safetensors weight map of a checkpoint with a single file."""
+
+    def __init__(self, file_name: str) -> None:
+        super().__init__()
+        self.file_name = file_name
+
+    def get(self, name, default=None):
+        return self.file_name
+
+
 class _DiskEngramRows:
     """Rows of one Engram table, read on demand from the checkpoint files.
 
@@ -101,9 +112,19 @@ class _DiskEngramRows:
         import struct
 
         index_path = os.path.join(model_dir, "model.safetensors.index.json")
+        single_path = os.path.join(model_dir, "model.safetensors")
         try:
             with open(index_path) as index_file:
                 weight_map = json.load(index_file)["weight_map"]
+        except FileNotFoundError:
+            if not os.path.isfile(single_path):
+                raise ValueError(
+                    "Engram disk offload needs a local checkpoint directory with "
+                    f"model.safetensors.index.json or model.safetensors; found "
+                    f"neither in {model_dir}"
+                ) from None
+            # An unsharded checkpoint: every tensor is in the one file.
+            weight_map = _AllIn("model.safetensors")
         except OSError as exc:
             raise ValueError(
                 f"Engram disk offload needs a local checkpoint directory with "
@@ -125,7 +146,9 @@ class _DiskEngramRows:
             with open(path, "rb") as shard:
                 (header_len,) = struct.unpack("<Q", shard.read(8))
                 header = json.loads(shard.read(header_len))
-            meta = header[name]
+            meta = header.get(name)
+            if meta is None:
+                raise ValueError(f"Engram disk offload: {name} is not in {file_name}")
             rows, cols = meta["shape"]
             begin, end = meta["data_offsets"]
             if (

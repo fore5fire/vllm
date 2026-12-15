@@ -90,3 +90,38 @@ def test_rejects_mismatched_checkpoint(checkpoint, kwargs):
             args["row_bytes"],
             args["scale_dim"],
         )
+
+
+@pytest.mark.parametrize("indexed", [True, False])
+def test_fp8_table_layout(tmp_path, indexed):
+    """The official checkpoint's tables: FP8 (E4M3) rows of 256 values with
+    eight E8M0 block scales; also from an unsharded `model.safetensors`."""
+    rows, dim = 3000, 256
+    rng = np.random.default_rng(1)
+    weight = rng.integers(0, 256, (rows, dim), dtype=np.uint8)
+    scale = rng.integers(0, 256, (rows, dim // 32), dtype=np.uint8)
+    base = "layers.14.engram.embed"
+    names = (f"{base}.weight", f"{base}.scale")
+    file_name = "model-00048-of-00048.safetensors" if indexed else "model.safetensors"
+    _write_shard(
+        tmp_path / file_name,
+        {names[0]: ("F8_E4M3", weight), names[1]: ("F8_E8M0", scale)},
+    )
+    if indexed:
+        (tmp_path / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": dict.fromkeys(names, file_name)})
+        )
+    # A rank's rows start at its first head's offset into the table.
+    reader = _DiskEngramRows(str(tmp_path), base, 2000, dim, dim // 32)
+    ids = np.array([1999, 0, 2500, 7, 2999], dtype=np.int64)
+    out_w = np.zeros((8, dim), np.uint8)
+    out_s = np.zeros((8, dim // 32), np.uint8)
+    reader.gather(ids, out_w, out_s)
+    assert (out_w[:5] == weight[ids]).all() and (out_s[:5] == scale[ids]).all()
+    with pytest.raises(ValueError, match="Engram disk offload"):
+        _DiskEngramRows(str(tmp_path), "layers.1.engram.embed", 2000, dim, 8)
+
+
+def test_missing_checkpoint_files(tmp_path):
+    with pytest.raises(ValueError, match="Engram disk offload"):
+        _DiskEngramRows(str(tmp_path), BASE, ROWS, ROW_BYTES, SCALE_DIM)

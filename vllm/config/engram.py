@@ -49,9 +49,10 @@ class EngramConfig:
     Grace host memory when enabled and HBM when disabled."""
 
     disk_offload: bool = False
-    """Keep Qwen4Exp PLE tables in the checkpoint files and read each step's
-    rows on the host instead of allocating the table. Takes precedence over
-    cpu_offload."""
+    """Keep Qwen4Exp PLE tables or DeepSeek V4.1 Engram tables in the
+    checkpoint files and read each step's rows on the host instead of
+    allocating the table. Takes precedence over cpu_offload (which DeepSeek
+    V4.1 still requires, for its prefetch stream)."""
 
     embedding_across_dp: bool = False
     """Shard embeddings across TP and all DP ranks when enabled.
