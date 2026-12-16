@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+import vllm.envs as envs
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
@@ -113,6 +114,30 @@ def pack_for_gemv(
     return pack_weight(weight, codes)
 
 
+def unpack_gemv_weight(
+    packed: torch.Tensor, factors: torch.Tensor, n: int, k: int
+) -> torch.Tensor:
+    """The BF16 weight `[N, K]` of a `pack_weight` copy: the inverse of its
+    byte permutation, times each 32 x 32 block's `2^(s - 127)` (exact in
+    BF16, as the load-time dequantization)."""
+    from .specialized_decode.ampere.gemv import GROUP, TILE_ROWS
+
+    out = torch.empty((n, k), dtype=torch.bfloat16, device=packed.device)
+    # One pass: the inverse permutation and the FP8 -> BF16 conversion.
+    out.view(n // TILE_ROWS, 2, 8, k // GROUP, 4, 4, 2).copy_(
+        packed.view(torch.float8_e4m3fn)
+        .view(n // TILE_ROWS, k // GROUP, 8, 4, 4, 2, 2)
+        .permute(0, 6, 2, 1, 3, 4, 5)
+    )
+    # Each factor word holds the BF16 bits of 2^(s - 7) twice; 2^(s - 127) is
+    # that times 2^-120.
+    exp = ((factors & 0xFFFF) >> 7) - 120 - 127
+    scale = torch.exp2(exp.to(torch.float32)).to(torch.bfloat16)
+    scale = scale.repeat_interleave(GROUP, dim=0)  # [N, K / 32]
+    out.view(n, k // GROUP, GROUP).mul_(scale.unsqueeze(-1))
+    return out
+
+
 @functools.cache
 def bf16_mxfp8_linear_method_cls() -> type[ModelOptLinearMethod]:
     """`ModelOptLinearMethod` with the MXFP8 weights dequantized to BF16 at
@@ -133,8 +158,6 @@ def bf16_mxfp8_linear_method_cls() -> type[ModelOptLinearMethod]:
 
     from .specialized_decode.ampere.gemv import mxfp8_gemv
 
-    MXFP8_BLOCK = 32
-
     class DecodeGemvMxfp8LinearKernel(EmulationMxfp8LinearKernel):
         """BF16 cuBLAS on the weights dequantized at load, and the FP8 GEMV
         on a packed copy of the FP8 weights for small decode steps."""
@@ -144,9 +167,10 @@ def bf16_mxfp8_linear_method_cls() -> type[ModelOptLinearMethod]:
         # streams at once), or None when the GEMV cannot take the weight.
         gemv: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
-        # The layer keeps its FP8 weight and dequantizes it per step for
-        # steps larger than the GEMV takes (VLLM_DSV41_DENSE_FP8_RESIDENT).
-        fp8_resident: bool = False
+        # [N, K] of a layer whose only weight copy is the GEMV's packed one,
+        # dequantized per step for steps larger than the GEMV takes
+        # (VLLM_DSV41_DENSE_FP8_RESIDENT); None otherwise.
+        fp8_resident: tuple[int, int] | None = None
 
         def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
             weight, scales = layer.weight, layer.weight_scale
@@ -160,16 +184,22 @@ def bf16_mxfp8_linear_method_cls() -> type[ModelOptLinearMethod]:
                 and envs.VLLM_DSV41_DENSE_FP8_RESIDENT
                 and weight.element_size() == 1
             ):
-                # Half the bytes of the BF16 copy; the batched wo_a (which the
-                # SM80 attention reads as BF16) is never packed, so stays BF16.
-                n, k = weight.shape
-                replace_parameter(layer, "weight", weight.data.contiguous())
-                replace_parameter(
-                    layer,
-                    "weight_scale",
-                    scales.data[:n, : k // MXFP8_BLOCK].contiguous(),
-                )
-                self.fp8_resident = True
+                # The packed copy is a byte permutation of the FP8 weight, so it
+                # is the only copy kept: a third of the FP8 + BF16 pair. The
+                # batched wo_a (which the SM80 attention reads as BF16) is
+                # never packed, so stays BF16. A weight reload cannot refill a
+                # dropped weight.
+                self.fp8_resident = tuple(weight.shape)
+                # Write the packed bytes over the FP8 weight's own storage: a
+                # freed weight leaves a hole in the allocator's segments that
+                # the KV cache (allocated outside them) never gets back.
+                w = weight.data
+                if w.is_contiguous() and w.untyped_storage().nbytes() == w.numel():
+                    w.view(torch.uint8).view(-1).copy_(packed[0].view(-1))
+                    packed = (w.view(torch.uint8).view(packed[0].shape), packed[1])
+                empty = torch.empty(0, dtype=weight.dtype, device=weight.device)
+                replace_parameter(layer, "weight", empty)
+                replace_parameter(layer, "weight_scale", empty.view(torch.uint8))
             else:
                 super().process_weights_after_loading(layer)
             if self.gemv is not None:
@@ -209,13 +239,9 @@ def bf16_mxfp8_linear_method_cls() -> type[ModelOptLinearMethod]:
             ):
                 blocks, factors, counters = self.gemv
                 return mxfp8_gemv(x, blocks, factors, counters=counters)
-            if self.fp8_resident:
-                w, sc = layer.weight, layer.weight_scale
-                n, k = w.shape
-                # E8M0 scales are powers of two: exact in BF16.
-                descale = torch.exp2(sc.to(torch.float32) - 127.0).to(torch.bfloat16)
-                wb = (w.view(n, k // MXFP8_BLOCK, MXFP8_BLOCK).to(torch.bfloat16)
-                      * descale.unsqueeze(-1)).view(n, k)  # fmt: skip
+            if self.fp8_resident is not None:
+                assert self.gemv is not None
+                wb = unpack_gemv_weight(*self.gemv[:2], *self.fp8_resident)
                 return torch.nn.functional.linear(x, wb.to(x.dtype), bias)
             return super().apply_weights(layer, x, bias)
 
