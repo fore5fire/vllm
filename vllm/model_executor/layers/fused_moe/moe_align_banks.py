@@ -23,7 +23,7 @@ ALIGN_MAX_SLOTS = 256
 def _align_two_banks_kernel(
     ids_ptr, map0_ptr, map1_ptr, offs_ptr,
     sorted0_ptr, sorted1_ptr, eids0_ptr, eids1_ptr, post0_ptr, post1_ptr,
-    S, CAP,
+    S, CAP, NBLK, E,
     BLOCK: tl.constexpr, BLOCK_S: tl.constexpr, BLOCK_E: tl.constexpr,
     MAX_BLOCKS_PER_EXPERT: tl.constexpr,
 ):  # fmt: skip
@@ -41,8 +41,11 @@ def _align_two_banks_kernel(
 
     s = tl.arange(0, BLOCK_S)
     smask = s < S
-    gid = tl.load(ids_ptr + s, mask=smask, other=0)
-    loc = tl.load(map_ptr + gid, mask=smask, other=-1)
+    gid = tl.load(ids_ptr + s, mask=smask, other=-1)
+    # Ids outside the experts (padding rows of warmup and capture runs) route
+    # nowhere.
+    gvalid = smask & (gid >= 0) & (gid < E)
+    loc = tl.load(map_ptr + gid, mask=gvalid, other=-1)
     valid = smask & (loc >= 0)
     # The last bin collects the slots of the other bank and padding.
     loc = tl.where(valid, loc, BLOCK_E - 1)
@@ -70,13 +73,15 @@ def _align_two_banks_kernel(
     kvalid = key_e < BLOCK_E - 1
     start = tl.load(starts_ptr + key_e, mask=kvalid, other=0)
     first = tl.load(firsts_ptr + key_e, mask=kvalid, other=0)
-    tl.store(sorted_ptr + start + (s - first), key_s, mask=kvalid)
+    dst = start + (s - first)
+    tl.store(sorted_ptr + dst, key_s, mask=kvalid & (dst < CAP))
 
     # Expert of every block.
     first_block = starts // BLOCK
     nblocks = padded // BLOCK
     for t in range(MAX_BLOCKS_PER_EXPERT):
-        tl.store(eids_ptr + first_block + t, e, mask=t < nblocks)
+        tl.store(eids_ptr + first_block + t, e,
+                 mask=(t < nblocks) & (first_block + t < NBLK))  # fmt: skip
     tl.store(post_ptr, tl.sum(padded, axis=0))
 
 
@@ -94,10 +99,10 @@ def align_two_banks(
     num_experts: int,
     map0: torch.Tensor,
     map1: torch.Tensor,
-    offsets: torch.Tensor,
 ) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
-    """(sorted_token_ids, expert_ids, num_tokens_post_padded) of both banks;
-    `offsets`: int32 scratch of 4 x a power of two above num_experts."""
+    """(sorted_token_ids, expert_ids, num_tokens_post_padded) of both banks.
+    Every store is bounded by its output's size, and ids outside the experts
+    route nowhere, so inputs of dummy runs cannot fault."""
     ids = topk_ids.reshape(-1)
     S = ids.numel()
     assert S <= ALIGN_MAX_SLOTS
@@ -110,11 +115,12 @@ def align_two_banks(
     eids1 = torch.zeros((nblk,), dtype=torch.int32, device=dev)
     post0 = torch.empty((1,), dtype=torch.int32, device=dev)
     post1 = torch.empty((1,), dtype=torch.int32, device=dev)
-    block_e = offsets.numel() // 4
+    block_e = triton.next_power_of_2(num_experts + 1)
+    offsets = torch.empty((4 * block_e,), dtype=torch.int32, device=dev)
     _align_two_banks_kernel[(2,)](
         ids, map0, map1, offsets,
         sorted0, sorted1, eids0, eids1, post0, post1,
-        S, cap,
+        S, cap, nblk, num_experts,
         BLOCK=block, BLOCK_S=max(32, triton.next_power_of_2(S)),
         BLOCK_E=block_e, MAX_BLOCKS_PER_EXPERT=triton.cdiv(S, block),
         num_warps=4,

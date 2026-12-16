@@ -43,7 +43,6 @@ import regex as re
 import torch
 
 import vllm.envs as envs
-from vllm.triton_utils import triton
 from vllm.config import get_current_vllm_config
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.expert_banks import (
@@ -410,8 +409,6 @@ class Exl3MoEMethod(FusedMoEMethodBase):
         if len(self.banks) > 1:
             layer.expert_banks = tuple(self.banks)
             _stager.order.append(self)
-            # Before any CUDA-graph capture: the fused align's scratch.
-            _align_scratch(device, layout.num_experts)
         self.suh13 = layer.w13_suh.data
         self.suh2 = layer.w2_suh.data
         self.codebook_id = CODEBOOKS[self.codebook]
@@ -602,18 +599,6 @@ class _HostBankStager:
 
 
 _stager = _HostBankStager()
-_align_scratches: dict[torch.device, torch.Tensor] = {}
-
-
-def _align_scratch(device: torch.device, num_experts: int) -> torch.Tensor:
-    """align_two_banks' per-expert offsets, one buffer per device: the MoE
-    layers run one after another on one stream."""
-    scratch = _align_scratches.get(device)
-    if scratch is None:
-        size = 4 * triton.next_power_of_2(num_experts + 1)
-        scratch = torch.empty(size, dtype=torch.int32, device=device)
-        _align_scratches[device] = scratch
-    return scratch
 _bank_stream: torch.cuda.Stream | None = None
 
 
@@ -677,8 +662,7 @@ def exl3_moe_banks(
     ):
         routings = list(
             align_two_banks(
-                ids, block, num_experts, banks[0].expert_map, banks[1].expert_map,
-                _align_scratch(x.device, num_experts),
+                ids, block, num_experts, banks[0].expert_map, banks[1].expert_map
             )
         )  # fmt: skip
     else:
