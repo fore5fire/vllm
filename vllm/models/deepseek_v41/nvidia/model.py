@@ -1669,6 +1669,12 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 # Vision weights are loaded by the outer multimodal wrapper.
                 logger.warning_once("Skipping non-text weight: %s", name)
                 continue
+            if (
+                name.startswith("layers.")
+                and int(name.split(".", 2)[1]) >= self.config.num_hidden_layers
+            ):
+                # A checkpoint's layers past a num_hidden_layers override.
+                continue
             if ".shared_experts." in name:
                 if is_pp_missing_parameter(name, self):
                     continue
