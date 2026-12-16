@@ -237,6 +237,7 @@ if TYPE_CHECKING:
     VLLM_EXL3_OVERLAP_BANKS: bool = True
     VLLM_EXL3_STAGE_PREFETCH: bool = False
     VLLM_EXL3_STAGE_SWITCH: str = ""
+    VLLM_DSV41_DENSE_FP8_RESIDENT: bool = False
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_HYBRID_EP_MOE: bool = False
@@ -1839,6 +1840,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Benchmarking: stage EXL3 host banks only while this file exists, and
     # prefetch only while FILE.prefetch exists.
     "VLLM_EXL3_STAGE_SWITCH": lambda: os.getenv("VLLM_EXL3_STAGE_SWITCH", ""),
+    # SM80 DeepSeek-V4.1: keep the GEMV-packed MXFP8 linear layers' weights in
+    # FP8 and dequantize per step above the GEMV's rows, instead of holding a
+    # BF16 copy (about half the dense layers' bytes per GPU).
+    "VLLM_DSV41_DENSE_FP8_RESIDENT": lambda: os.getenv(
+        "VLLM_DSV41_DENSE_FP8_RESIDENT", "0"
+    )
+    == "1",
     "VLLM_DSV41_AMPERE_PCIE_PEERS": lambda: bool(
         int(os.getenv("VLLM_DSV41_AMPERE_PCIE_PEERS", "0"))
     ),

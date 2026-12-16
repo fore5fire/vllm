@@ -128,7 +128,12 @@ def bf16_mxfp8_linear_method_cls() -> type[ModelOptLinearMethod]:
         ModelOptLinearMethod,
     )
 
+    import vllm.envs as envs
+    from vllm.model_executor.utils import replace_parameter
+
     from .specialized_decode.ampere.gemv import mxfp8_gemv
+
+    MXFP8_BLOCK = 32
 
     class DecodeGemvMxfp8LinearKernel(EmulationMxfp8LinearKernel):
         """BF16 cuBLAS on the weights dequantized at load, and the FP8 GEMV
@@ -139,6 +144,10 @@ def bf16_mxfp8_linear_method_cls() -> type[ModelOptLinearMethod]:
         # streams at once), or None when the GEMV cannot take the weight.
         gemv: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
+        # The layer keeps its FP8 weight and dequantizes it per step for
+        # steps larger than the GEMV takes (VLLM_DSV41_DENSE_FP8_RESIDENT).
+        fp8_resident: bool = False
+
         def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
             weight, scales = layer.weight, layer.weight_scale
             assert isinstance(weight, torch.Tensor)
@@ -146,7 +155,23 @@ def bf16_mxfp8_linear_method_cls() -> type[ModelOptLinearMethod]:
             packed = None
             if self.config.bmm_batch_size is None:
                 packed = pack_for_gemv(weight.data, scales.data)
-            super().process_weights_after_loading(layer)
+            if (
+                packed is not None
+                and envs.VLLM_DSV41_DENSE_FP8_RESIDENT
+                and weight.element_size() == 1
+            ):
+                # Half the bytes of the BF16 copy; the batched wo_a (which the
+                # SM80 attention reads as BF16) is never packed, so stays BF16.
+                n, k = weight.shape
+                replace_parameter(layer, "weight", weight.data.contiguous())
+                replace_parameter(
+                    layer,
+                    "weight_scale",
+                    scales.data[:n, : k // MXFP8_BLOCK].contiguous(),
+                )
+                self.fp8_resident = True
+            else:
+                super().process_weights_after_loading(layer)
             if self.gemv is not None:
                 # A reload of the weights (reload_weights, a weight update in
                 # RL) runs this again, and captured CUDA graphs read the first
@@ -184,6 +209,14 @@ def bf16_mxfp8_linear_method_cls() -> type[ModelOptLinearMethod]:
             ):
                 blocks, factors, counters = self.gemv
                 return mxfp8_gemv(x, blocks, factors, counters=counters)
+            if self.fp8_resident:
+                w, sc = layer.weight, layer.weight_scale
+                n, k = w.shape
+                # E8M0 scales are powers of two: exact in BF16.
+                descale = torch.exp2(sc.to(torch.float32) - 127.0).to(torch.bfloat16)
+                wb = (w.view(n, k // MXFP8_BLOCK, MXFP8_BLOCK).to(torch.bfloat16)
+                      * descale.unsqueeze(-1)).view(n, k)  # fmt: skip
+                return torch.nn.functional.linear(x, wb.to(x.dtype), bias)
             return super().apply_weights(layer, x, bias)
 
     class BF16Mxfp8LinearMethod(ModelOptLinearMethod):
