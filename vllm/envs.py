@@ -242,6 +242,9 @@ if TYPE_CHECKING:
     VLLM_TP_PAIR_AR_MAX_CTAS: int = 4
     VLLM_TP_PAIR_AR_P2P: bool = True
     VLLM_ASYNC_ONE_PREFILL_CHUNK: bool = False
+    VLLM_PREFILL_DECODE_TARGET_TPS: float = 0.0
+    VLLM_PREFILL_DECODE_MAX_STEPS: int = 32
+    VLLM_PREFILL_DECODE_TARGET_FILE: str = ""
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_HYBRID_EP_MOE: bool = False
@@ -1872,6 +1875,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_ASYNC_ONE_PREFILL_CHUNK", "0"
     )
     == "1",
+    # While requests decode, hold prefill chunks until every decoding request
+    # has produced this many tokens per second since the last prefill chunk
+    # was scheduled (the prefill step included). 0 disables.
+    "VLLM_PREFILL_DECODE_TARGET_TPS": lambda: float(
+        os.getenv("VLLM_PREFILL_DECODE_TARGET_TPS", "0")
+    ),
+    # At most this many decode-only steps between two prefill chunks, so a
+    # target the decodes cannot reach does not stop prefills.
+    "VLLM_PREFILL_DECODE_MAX_STEPS": lambda: int(
+        os.getenv("VLLM_PREFILL_DECODE_MAX_STEPS", "32")
+    ),
+    # A file holding "TARGET_TPS [MAX_STEPS]" that overrides both while it
+    # exists, re-read every second: to compare settings on one server.
+    "VLLM_PREFILL_DECODE_TARGET_FILE": lambda: os.getenv(
+        "VLLM_PREFILL_DECODE_TARGET_FILE", ""
+    ),
     "VLLM_DSV41_AMPERE_PCIE_PEERS": lambda: bool(
         int(os.getenv("VLLM_DSV41_AMPERE_PCIE_PEERS", "0"))
     ),

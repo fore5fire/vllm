@@ -11337,3 +11337,51 @@ def test_kv_allocation_failure_does_not_inflate_encoder_decoder_free_slots(
     assert (request.request_id in output.num_scheduled_tokens) == expect_scheduled
     assert (request in scheduler.waiting) != expect_scheduled
     assert manager.num_free_slots == cache_size
+
+
+@pytest.mark.parametrize("target_tps", [0.0, 1e12])
+def test_prefill_duty_holds_prefill_chunks_for_decodes(monkeypatch, target_tps):
+    """VLLM_PREFILL_DECODE_TARGET_TPS: while a request decodes below the
+    target, another request's prefill chunks wait, at most
+    VLLM_PREFILL_DECODE_MAX_STEPS decode-only steps."""
+    monkeypatch.setenv("VLLM_PREFILL_DECODE_TARGET_TPS", str(target_tps))
+    monkeypatch.setenv("VLLM_PREFILL_DECODE_MAX_STEPS", "3")
+    scheduler = create_scheduler(max_num_batched_tokens=64)
+    [decode] = create_requests(1, num_tokens=10, max_tokens=100, req_ids=["d"])
+    [prefill] = create_requests(1, num_tokens=200, max_tokens=100, req_ids=["p"])
+
+    def step(output):
+        ids = list(output.num_scheduled_tokens)
+        sampled = [
+            [0] if scheduler.requests[i].num_computed_tokens
+            >= scheduler.requests[i].num_tokens else []
+            for i in ids
+        ]
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=ids,
+                sampled_token_ids=sampled,
+                logprobs=None,
+                prompt_logprobs_dict={},
+                pooler_output=[],
+            ),
+        )
+
+    scheduler.add_request(decode)
+    step(scheduler.schedule())
+    # The decode request's own prefill step started the window.
+    scheduler.add_request(prefill)
+    held = 0
+    for _ in range(6):
+        out = scheduler.schedule()
+        assert out.num_scheduled_tokens.get("d") == 1
+        if "p" in out.num_scheduled_tokens:
+            break
+        held += 1
+        step(out)
+    assert held == (3 if target_tps else 0)
+    step(out)
+    # A new window: held again.
+    out = scheduler.schedule()
+    assert ("p" in out.num_scheduled_tokens) == (not target_tps)
