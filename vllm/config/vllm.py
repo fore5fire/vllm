@@ -701,11 +701,14 @@ class VllmConfig:
         ):
             # The scheduler keeps at most one prefill chunk of a request in
             # flight; the other concurrent batches can only hold its decode
-            # steps (a token plus the draft tokens each).
-            spec = self.speculative_config
-            step = 1 + (spec.num_speculative_tokens if spec is not None else 0)
+            # steps (a token plus the scheduled draft tokens each). Each step
+            # also reserves the drafter's lookahead slots (allocate_slots),
+            # which the sliding-window cap does not add on its own.
+            lookahead = self.num_lookahead_tokens
+            step = 1 + self.num_scheduled_spec_tokens + lookahead
             return (
                 self.scheduler_config.max_num_batched_tokens
+                + lookahead
                 + (self.max_concurrent_batches - 1) * step
             )
         return (
