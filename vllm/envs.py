@@ -238,6 +238,7 @@ if TYPE_CHECKING:
     VLLM_EXL3_STAGE_PREFETCH: bool = False
     VLLM_EXL3_STAGE_SWITCH: str = ""
     VLLM_EXL3_WIDE_LOW_RANK_LAYERS: str = ""
+    VLLM_EXL3_FUSED_ALIGN: bool = True
     VLLM_DSV41_DENSE_FP8_RESIDENT: bool = False
     VLLM_TP_PAIR_AR_MIN_BYTES: int = 0
     VLLM_TP_PAIR_AR_MAX_CTAS: int = 4
@@ -1855,6 +1856,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_EXL3_WIDE_LOW_RANK_LAYERS": lambda: os.getenv(
         "VLLM_EXL3_WIDE_LOW_RANK_LAYERS", ""
     ),
+    # Align both banks of a two-bank EXL3 MoE layer in one kernel
+    # (moe_align_banks.py) for decode-sized steps.
+    "VLLM_EXL3_FUSED_ALIGN": lambda: os.getenv("VLLM_EXL3_FUSED_ALIGN", "1") == "1",
     # SM80 DeepSeek-V4.1: keep the GEMV-packed MXFP8 linear layers' weights in
     # FP8 and dequantize per step above the GEMV's rows, instead of holding a
     # BF16 copy (about half the dense layers' bytes per GPU).
