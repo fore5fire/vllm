@@ -906,11 +906,14 @@ class Scheduler(SchedulerInterface):
 
             if (
                 self.one_prefill_chunk_in_flight
-                and request.is_prefill_chunk
                 and request.num_in_flight_tokens > 0
+                and request.num_output_placeholders == 0
+                and request.num_computed_tokens < request.num_tokens
             ):
-                # One prefill chunk per request in flight: the KV cache sizes
-                # sliding-window groups for that (VllmConfig.max_in_flight_tokens).
+                # One prefill (or recompute) chunk per request in flight: the KV
+                # cache sizes sliding-window groups for that
+                # (VllmConfig.max_in_flight_tokens). A decode step in flight has
+                # output placeholders, so decodes keep their async overlap.
                 req_index += 1
                 continue
 
