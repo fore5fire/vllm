@@ -694,6 +694,20 @@ class VllmConfig:
         # Recycling-aware KV cache specs (sliding-window, chunked-local) reserve
         # for this because out-of-window blocks are freed on the processed-token
         # basis, so in-flight steps transiently keep their blocks.
+        if (
+            envs.VLLM_ASYNC_ONE_PREFILL_CHUNK
+            and self.parallel_config.pipeline_parallel_size == 1
+            and self.max_concurrent_batches > 1
+        ):
+            # The scheduler keeps at most one prefill chunk of a request in
+            # flight; the other concurrent batches can only hold its decode
+            # steps (a token plus the draft tokens each).
+            spec = self.speculative_config
+            step = 1 + (spec.num_speculative_tokens if spec is not None else 0)
+            return (
+                self.scheduler_config.max_num_batched_tokens
+                + (self.max_concurrent_batches - 1) * step
+            )
         return (
             self.max_concurrent_batches * self.scheduler_config.max_num_batched_tokens
         )

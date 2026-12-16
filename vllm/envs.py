@@ -240,6 +240,7 @@ if TYPE_CHECKING:
     VLLM_DSV41_DENSE_FP8_RESIDENT: bool = False
     VLLM_TP_PAIR_AR_MIN_BYTES: int = 0
     VLLM_TP_PAIR_AR_MAX_CTAS: int = 4
+    VLLM_ASYNC_ONE_PREFILL_CHUNK: bool = False
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_HYBRID_EP_MOE: bool = False
@@ -1860,6 +1861,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TP_PAIR_AR_MAX_CTAS": lambda: int(
         os.getenv("VLLM_TP_PAIR_AR_MAX_CTAS", "4")
     ),
+    # Async scheduling: keep at most one prefill chunk of a request in flight,
+    # so sliding-window KV groups reserve one max_num_batched_tokens chunk per
+    # request instead of one per concurrent batch.
+    "VLLM_ASYNC_ONE_PREFILL_CHUNK": lambda: os.getenv(
+        "VLLM_ASYNC_ONE_PREFILL_CHUNK", "0"
+    )
+    == "1",
     "VLLM_DSV41_AMPERE_PCIE_PEERS": lambda: bool(
         int(os.getenv("VLLM_DSV41_AMPERE_PCIE_PEERS", "0"))
     ),

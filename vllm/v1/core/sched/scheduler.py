@@ -8,6 +8,7 @@ from dataclasses import replace
 from math import lcm
 from typing import Any
 
+import vllm.envs as envs
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import (
@@ -472,6 +473,11 @@ class Scheduler(SchedulerInterface):
             for group in kv_cache_config.kv_cache_groups
             if isinstance(group.manager_config.params, MambaManager.Params)
         ]
+        # VllmConfig.max_in_flight_tokens counts on this (PP keeps its chunks).
+        self.one_prefill_chunk_in_flight = (
+            envs.VLLM_ASYNC_ONE_PREFILL_CHUNK
+            and vllm_config.parallel_config.pipeline_parallel_size == 1
+        )
         self.prefill_chunk_alignment = max(
             (p.prefill_chunk_alignment for p in mamba_params), default=1
         )
@@ -895,6 +901,16 @@ class Scheduler(SchedulerInterface):
             if defer_prefills and request.is_prefill_chunk:
                 # DP prefill balancing: defer this in-progress prefill chunk to a
                 # cadence-aligned step; decodes still run to fill this step.
+                req_index += 1
+                continue
+
+            if (
+                self.one_prefill_chunk_in_flight
+                and request.is_prefill_chunk
+                and request.num_in_flight_tokens > 0
+            ):
+                # One prefill chunk per request in flight: the KV cache sizes
+                # sliding-window groups for that (VllmConfig.max_in_flight_tokens).
                 req_index += 1
                 continue
 

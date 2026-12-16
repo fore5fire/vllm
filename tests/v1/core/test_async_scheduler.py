@@ -1015,3 +1015,30 @@ def test_pp_microbatch_cap_progress(unchunked: str | None):
         steps.append(scheduler.schedule().total_num_scheduled_tokens)
     assert sum(steps) == 400 and 0 not in steps
     assert not unchunked or steps == [400]
+
+
+def test_one_prefill_chunk_in_flight(monkeypatch):
+    monkeypatch.setenv("VLLM_ASYNC_ONE_PREFILL_CHUNK", "1")
+    scheduler = create_scheduler(async_scheduling=True, max_num_batched_tokens=64)
+    # One chunk plus one decode step of the other concurrent batch.
+    assert scheduler.vllm_config.max_in_flight_tokens == 64 + 1
+    short, long = create_requests(num_requests=2, num_tokens=10, max_tokens=50)
+    long.prompt_token_ids.extend([0] * 190)
+    long._all_token_ids.extend([0] * 190)
+    long.num_prompt_tokens = 200
+    scheduler.add_request(short)
+    first = scheduler.schedule()
+    scheduler.update_from_output(first, _make_model_runner_output(first))
+    scheduler.add_request(long)
+    step1 = scheduler.schedule()
+    step2 = scheduler.schedule()
+    # The short request keeps decoding in both in-flight steps; the long one
+    # gets a second chunk only once its first has come back.
+    assert short.request_id in step1.num_scheduled_tokens
+    assert short.request_id in step2.num_scheduled_tokens
+    assert step1.num_scheduled_tokens[long.request_id] > 0
+    assert long.request_id not in step2.num_scheduled_tokens
+    scheduler.update_from_output(step1, _make_model_runner_output(step1))
+    step3 = scheduler.schedule()
+    assert step3.num_scheduled_tokens[long.request_id] > 0
+
