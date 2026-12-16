@@ -4,6 +4,7 @@
 
 import copy
 import gc
+import os
 from bisect import bisect_right
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -84,6 +85,13 @@ KV_CACHE_NON_TORCH_RESERVE_BYTES = (2 if current_platform.is_rocm() else 1) << 2
 # Share of the headroom warmup leaves uncommitted, on top of the profiled
 # activation peak, for transients the profiling run does not exercise.
 KV_CACHE_WARMUP_RESERVE_FRACTION = 0.1
+# The margin above covers fragmentation beyond the allocated peak; torch's
+# reservation growth measures that fragmentation directly. With this set, the
+# headroom keeps the larger of the two instead of their sum, which on 40 GB
+# cards with a ~1.25 GiB peak leaves ~0.5 GiB more to the KV cache.
+KV_CACHE_MARGIN_COVERS_GROWTH = os.environ.get(
+    "VLLM_KV_CACHE_MARGIN_COVERS_GROWTH", "0"
+) == "1"
 
 
 class ExtensibleKVCache:
@@ -662,8 +670,14 @@ def measure_kv_cache_bytes(
     non_kv_used = init_free_memory - free_memory - committed_bytes
     headroom = free_memory + committed_bytes
     margin = max(margin_floor_bytes, int(transient_peak_bytes * margin_fraction))
-    available = min(requested_memory - non_kv_used, headroom - margin)
-    available -= max(transient_peak_bytes, torch_reserve_growth_bytes)
+    kept = max(transient_peak_bytes, torch_reserve_growth_bytes)
+    if KV_CACHE_MARGIN_COVERS_GROWTH:
+        available = min(
+            requested_memory - non_kv_used - kept,
+            headroom - max(margin + transient_peak_bytes, torch_reserve_growth_bytes),
+        )
+    else:
+        available = min(requested_memory - non_kv_used, headroom - margin) - kept
     return max(available, 0)
 
 

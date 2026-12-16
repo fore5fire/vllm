@@ -1129,3 +1129,33 @@ def test_drafter_capture_writes_kv_only_to_the_null_block(
         speculative_config={"method": "mtp", "num_speculative_tokens": 3},
     ) as runner:
         runner.generate_greedy(["The capital of France is"], max_tokens=16)
+
+
+def test_measure_kv_cache_bytes_margin_covers_growth(monkeypatch):
+    import vllm.v1.worker.extensible_kv_cache as ekv
+
+    gib = 1 << 30
+    common = dict(
+        init_free_memory=10 * gib,
+        free_memory=6 * gib,
+        committed_bytes=1 * gib,
+        requested_memory=20 * gib,
+        transient_peak_bytes=gib,
+        margin_floor_bytes=gib,
+        margin_fraction=0.0,
+    )
+    # Default: margin (1) and the larger of peak and growth (2) both come off
+    # the 7 GiB headroom.
+    assert measure_kv_cache_bytes(torch_reserve_growth_bytes=2 * gib, **common) == 4 * gib
+    monkeypatch.setattr(ekv, "KV_CACHE_MARGIN_COVERS_GROWTH", True)
+    # Growth within margin + peak: only margin + peak (2) are kept.
+    assert measure_kv_cache_bytes(torch_reserve_growth_bytes=2 * gib, **common) == 5 * gib
+    # Growth beyond margin + peak is kept in full.
+    assert measure_kv_cache_bytes(torch_reserve_growth_bytes=3 * gib, **common) == 4 * gib
+    # The explicit budget still keeps the larger of peak and growth.
+    assert (
+        measure_kv_cache_bytes(
+            torch_reserve_growth_bytes=2 * gib, **{**common, "requested_memory": 9 * gib}
+        )
+        == 4 * gib
+    )
