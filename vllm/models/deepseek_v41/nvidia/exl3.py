@@ -36,6 +36,7 @@ layer and only the two GEMMs run per bank.
 from __future__ import annotations
 
 import functools
+import os
 from typing import TYPE_CHECKING, Any
 
 import regex as re
@@ -149,6 +150,10 @@ class Exl3MoEMethod(FusedMoEMethodBase):
         self.banks: list[ExpertBank] = []
         self._layout: BankLayout | None = None
         self._host = HostStaging()
+        # Read now: the vLLM config context is not guaranteed after loading.
+        self.stage_tokens = (
+            get_current_vllm_config().offload_config.uva.moe_expert_stage_tokens
+        )
 
     # ------------------------------------------------------------------ weights
 
@@ -346,6 +351,7 @@ class Exl3MoEMethod(FusedMoEMethodBase):
         self._host.release(free=False)
         if len(self.banks) > 1:
             layer.expert_banks = tuple(self.banks)
+            _stager.order.append(self)
         self.suh13 = layer.w13_suh.data
         self.suh2 = layer.w2_suh.data
         self.codebook_id = CODEBOOKS[self.codebook]
@@ -389,11 +395,22 @@ class Exl3MoEMethod(FusedMoEMethodBase):
                 shared_experts_input, SharedExpertsOrder.MK_INTERNAL_OVERLAPPED
             )
         out = torch.empty_like(x)
+        banks = self.banks
+        if (
+            len(banks) > 1
+            and self.stage_tokens
+            and x.shape[0] >= self.stage_tokens
+            # A capture would bake in one step's copy.
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            _stager.ensure_slots(x.device)
+            if _stager.enabled():
+                banks = [banks[0], _stager.staged(self)]
         for start in range(0, x.shape[0], CHUNK_TOKENS):
             end = min(start + CHUNK_TOKENS, x.shape[0])
             exl3_moe_banks(
                 x[start:end],
-                self.banks,
+                banks,
                 self.suh13,
                 self.suh2,
                 topk_weights[start:end],
@@ -406,6 +423,111 @@ class Exl3MoEMethod(FusedMoEMethodBase):
         return out
 
 
+class _HostBankStager:
+    """GPU copies of host banks for large (prefill) steps.
+
+    A UVA read of a host bank costs interconnect bytes for every expert block
+    that reads it, once per CHUNK_TOKENS sub-chunk, and the reading kernel holds
+    SMs while it waits, which slows the GPU bank's kernel beside it. One bulk
+    copy per layer per step serves every sub-chunk from GPU memory.
+
+    The copies go to two persistent slots sized for the largest host bank of
+    this rank, allocated by the first large step (the memory profiling run), so
+    the KV cache is sized around them as resident memory. Layers alternate
+    slots; with prefetch, the next host-bank layer's copy runs on a copy stream
+    into the other slot while this layer computes.
+    """
+
+    def __init__(self) -> None:
+        self.order: list[Exl3MoEMethod] = []
+        self._stream: torch.cuda.Stream | None = None
+        self._slots: list[torch.Tensor] = []
+        self._slot = 0
+        # (method, bank, ready event) of the copy issued ahead.
+        self._next: tuple[Exl3MoEMethod, ExpertBank, torch.cuda.Event] | None = None
+
+    @staticmethod
+    def enabled() -> bool:
+        # VLLM_EXL3_STAGE_SWITCH=PATH: stage only while PATH exists, to compare
+        # both paths on one server (the slots are allocated either way).
+        path = envs.VLLM_EXL3_STAGE_SWITCH
+        return not path or os.path.exists(path)
+
+    @staticmethod
+    def prefetch() -> bool:
+        path = envs.VLLM_EXL3_STAGE_SWITCH
+        if path:
+            return os.path.exists(path + ".prefetch")
+        return envs.VLLM_EXL3_STAGE_PREFETCH
+
+    @staticmethod
+    def _layout(method: Exl3MoEMethod) -> list[tuple[str, int, int]]:
+        """(name, offset, bytes) of a host bank's tensors in a slot."""
+        out, off = [], 0
+        for name, t in method.banks[1].tensors.items():
+            n = t.numel() * t.element_size()
+            out.append((name, off, n))
+            off += (n + 255) // 256 * 256
+        return out
+
+    def ensure_slots(self, device: torch.device) -> None:
+        if self._slots:
+            return
+        size = max(
+            (lay[-1][1] + lay[-1][2] for lay in map(self._layout, self.order)),
+            default=0,
+        )
+        self._slots = [
+            torch.empty(size, dtype=torch.uint8, device=device) for _ in range(2)
+        ]
+        logger.info(
+            "EXL3 host-bank staging: 2 slots of %.2f GiB", size / 2**30
+        )
+
+    def _copy(self, method: Exl3MoEMethod, slot: torch.Tensor) -> ExpertBank:
+        bank = method.banks[1]
+        assert bank.host is not None
+        tensors = {}
+        for name, off, n in self._layout(method):
+            t = bank.tensors[name]
+            view = slot[off : off + n].view(t.dtype).view(t.shape)
+            view.copy_(bank.host[name], non_blocking=True)
+            tensors[name] = view
+        return ExpertBank(tensors, bank.expert_map)
+
+    def staged(self, method: Exl3MoEMethod) -> ExpertBank:
+        cur = torch.cuda.current_stream()
+        pending, self._next = self._next, None
+        if pending is not None and pending[0] is method:
+            _, bank, ready = pending
+            cur.wait_event(ready)
+        else:
+            if pending is not None:
+                # A copy issued ahead for another layer may still be writing.
+                cur.wait_event(pending[2])
+            # The slot's last reader is earlier on this stream.
+            self._slot ^= 1
+            bank = self._copy(method, self._slots[self._slot])
+        if self.prefetch():
+            i = self.order.index(method) + 1
+            if i < len(self.order):
+                if self._stream is None:
+                    self._stream = torch.cuda.Stream()
+                # The other slot was read by the previous layer, all of whose
+                # kernels are already on this stream.
+                free = torch.cuda.Event()
+                free.record(cur)
+                self._slot ^= 1
+                with torch.cuda.stream(self._stream):
+                    self._stream.wait_event(free)
+                    nbank = self._copy(self.order[i], self._slots[self._slot])
+                    ready = torch.cuda.Event()
+                    ready.record(self._stream)
+                self._next = (self.order[i], nbank, ready)
+        return bank
+
+
+_stager = _HostBankStager()
 _bank_stream: torch.cuda.Stream | None = None
 
 

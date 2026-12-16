@@ -235,6 +235,8 @@ if TYPE_CHECKING:
     VLLM_DSV41_AMPERE_PCIE_PEERS: bool = False
     VLLM_EXPERT_BANKS_NUMA: str = ""
     VLLM_EXL3_OVERLAP_BANKS: bool = True
+    VLLM_EXL3_STAGE_PREFETCH: bool = False
+    VLLM_EXL3_STAGE_SWITCH: str = ""
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_HYBRID_EP_MOE: bool = False
@@ -1830,6 +1832,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # EXL3 routed experts: run the host bank's GEMMs on a second stream, next to
     # the GPU bank's.
     "VLLM_EXL3_OVERLAP_BANKS": lambda: os.getenv("VLLM_EXL3_OVERLAP_BANKS", "1") == "1",
+    # With --moe-expert-stage-tokens: copy the next EXL3 host bank while the
+    # current layer computes (two staged layers in GPU memory at once).
+    "VLLM_EXL3_STAGE_PREFETCH": lambda: os.getenv("VLLM_EXL3_STAGE_PREFETCH", "0")
+    == "1",
+    # Benchmarking: stage EXL3 host banks only while this file exists, and
+    # prefetch only while FILE.prefetch exists.
+    "VLLM_EXL3_STAGE_SWITCH": lambda: os.getenv("VLLM_EXL3_STAGE_SWITCH", ""),
     "VLLM_DSV41_AMPERE_PCIE_PEERS": lambda: bool(
         int(os.getenv("VLLM_DSV41_AMPERE_PCIE_PEERS", "0"))
     ),
