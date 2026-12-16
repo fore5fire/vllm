@@ -395,7 +395,63 @@ class CudaCommunicator(DeviceCommunicatorBase):
     def supports_sharded_sequential_sampling(self) -> bool:
         return self.pynccl_comm is not None and not self.pynccl_comm.disabled
 
+    def _pair_all_reduce_groups(self, input_: torch.Tensor):
+        """The (own pair, cross-pair partner) groups when `input_` takes the
+        pairwise all-reduce (VLLM_TP_PAIR_AR_MIN_BYTES), else None."""
+        min_bytes = envs.VLLM_TP_PAIR_AR_MIN_BYTES
+        if (
+            not min_bytes
+            or self.world_size != 4
+            or self.unique_name.split(":")[0] != "tp"
+            or input_.numel() * input_.element_size() < min_bytes
+            or input_.numel() % 2
+            or not input_.is_contiguous()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        if not hasattr(self, "_pair_groups"):
+            import torch.distributed as dist
+
+            self._pair_groups = None
+            if dist.get_world_size() == 4:
+                r = self.ranks
+                # NCCL's buffers scale with its channels: on 4x A100 the two
+                # communicators a rank joins take 582 MiB by default, 174 MiB
+                # at 4 CTAs, for 4.0 instead of 2.9 ms at 8192 rows of 5120.
+                opts = dist.ProcessGroupNCCL.Options()
+                opts.config.max_ctas = envs.VLLM_TP_PAIR_AR_MAX_CTAS
+                # new_group is collective over the world: every rank creates
+                # all four, in the same order. Created by the first large
+                # all-reduce, i.e. the memory profiling run, so the KV cache
+                # is sized around the communicators' buffers.
+                pairs = [dist.new_group(g, pg_options=opts)
+                         for g in ([r[0], r[1]], [r[2], r[3]])]  # fmt: skip
+                cross = [dist.new_group(g, pg_options=opts)
+                         for g in ([r[0], r[2]], [r[1], r[3]])]  # fmt: skip
+                self._pair_groups = (pairs[self.rank_in_group // 2],
+                                     cross[self.rank_in_group % 2])  # fmt: skip
+        return self._pair_groups
+
+    @staticmethod
+    def _pair_all_reduce(input_: torch.Tensor, pair, cross) -> torch.Tensor:
+        """Reduce-scatter in the NVLink pair, all-reduce each half with the
+        other pair's rank holding it, all-gather in the pair: the PCIe path
+        between the pairs carries half the tensor per direction instead of a
+        4-rank ring's 1.5x (4-5x faster at 1-8K rows of 5120 on 4x A100)."""
+        import torch.distributed as dist
+
+        half = torch.empty(
+            input_.numel() // 2, dtype=input_.dtype, device=input_.device
+        )
+        dist.reduce_scatter_tensor(half, input_.view(-1), group=pair)
+        dist.all_reduce(half, group=cross)
+        out = torch.empty_like(input_)
+        dist.all_gather_into_tensor(out.view(-1), half, group=pair)
+        return out
+
     def all_reduce(self, input_):
+        if (groups := self._pair_all_reduce_groups(input_)) is not None:
+            return self._pair_all_reduce(input_, *groups)
         fi_ar_comm = self.fi_ar_comm
         use_fi_ar = (
             fi_ar_comm is not None

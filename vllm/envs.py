@@ -238,6 +238,8 @@ if TYPE_CHECKING:
     VLLM_EXL3_STAGE_PREFETCH: bool = False
     VLLM_EXL3_STAGE_SWITCH: str = ""
     VLLM_DSV41_DENSE_FP8_RESIDENT: bool = False
+    VLLM_TP_PAIR_AR_MIN_BYTES: int = 0
+    VLLM_TP_PAIR_AR_MAX_CTAS: int = 4
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_HYBRID_EP_MOE: bool = False
@@ -1847,6 +1849,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_DSV41_DENSE_FP8_RESIDENT", "0"
     )
     == "1",
+    # TP4 whose ranks 0-1 and 2-3 are NVLink pairs joined by PCIe: TP
+    # all-reduces of at least this many bytes go pairwise (reduce-scatter in
+    # the pair, all-reduce of each half across the pairs, all-gather in the
+    # pair). 0 disables.
+    "VLLM_TP_PAIR_AR_MIN_BYTES": lambda: int(
+        os.getenv("VLLM_TP_PAIR_AR_MIN_BYTES", "0")
+    ),
+    # Max CTAs (channels) of the pairwise all-reduce's communicators.
+    "VLLM_TP_PAIR_AR_MAX_CTAS": lambda: int(
+        os.getenv("VLLM_TP_PAIR_AR_MAX_CTAS", "4")
+    ),
     "VLLM_DSV41_AMPERE_PCIE_PEERS": lambda: bool(
         int(os.getenv("VLLM_DSV41_AMPERE_PCIE_PEERS", "0"))
     ),
