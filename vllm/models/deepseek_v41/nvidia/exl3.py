@@ -57,6 +57,7 @@ from vllm.model_executor.layers.fused_moe.expert_banks import (
     place_pending_host_memory,
     plan_host_experts,
     plan_host_experts_balanced,
+    plan_host_experts_sized,
 )
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
     FusedMoEMethodBase,
@@ -123,7 +124,7 @@ def intermediate_blocks(
     """The 128-wide blocks of the intermediate dimension TP rank `tp_rank`
     holds in layer `layer_index`: whole blocks, `blocks % tp_size` ranks one
     more, which ranks rotating with the layer so that each holds the same
-    share over the model."""
+    share over the model, or as VLLM_EXL3_WIDE_LOW_RANK_LAYERS fixes them."""
     if intermediate % HAD_BLOCK:
         raise ValueError(
             f"EXL3 experts need an intermediate size divisible by {HAD_BLOCK}, "
@@ -133,10 +134,29 @@ def intermediate_blocks(
     if blocks < tp_size:
         raise ValueError(f"{blocks} Hadamard blocks cannot be split over TP={tp_size}")
     base, extra = divmod(blocks, tp_size)
-    first = layer_index * extra % tp_size
+    low_layers = _wide_low_rank_layers()
+    if low_layers is not None:
+        first = 0 if layer_index in low_layers else tp_size - extra
+    else:
+        first = layer_index * extra % tp_size
     widths = [base + ((r - first) % tp_size < extra) for r in range(tp_size)]
     start = sum(widths[:tp_rank])
     return range(start, start + widths[tp_rank])
+
+
+@functools.cache
+def _wide_low_rank_layers() -> frozenset[int] | None:
+    """VLLM_EXL3_WIDE_LOW_RANK_LAYERS as a set, None when unset.
+
+    Where the TP ranks read host memory at different rates (on the 4x A100
+    box the ranks whose host experts sit on the other socket's memory read
+    them ~35% slower), fixing which ranks are wide moves host bytes off the
+    slow ones at the same GPU memory: a rank holds the same GPU bytes of
+    experts either way, so narrow slices leave it fewer host bytes."""
+    spec = envs.VLLM_EXL3_WIDE_LOW_RANK_LAYERS
+    if not spec.strip():
+        return None
+    return frozenset(int(x) for x in spec.split(",") if x.strip())
 
 
 class Exl3MoEMethod(FusedMoEMethodBase):
@@ -154,6 +174,13 @@ class Exl3MoEMethod(FusedMoEMethodBase):
         self.stage_tokens = (
             get_current_vllm_config().offload_config.uva.moe_expert_stage_tokens
         )
+        # Whether this layer's prefill steps run every token (_HostBankStager).
+        config = get_current_vllm_config().model_config.hf_text_config
+        sources = getattr(config, "kv_source_layer_ids", None)
+        self.last_full_layer = (
+            max(sources) if sources and getattr(config, "sliding_window", None)
+            else None
+        )  # fmt: skip
 
     # ------------------------------------------------------------------ weights
 
@@ -177,6 +204,10 @@ class Exl3MoEMethod(FusedMoEMethodBase):
         from vllm.model_executor.models.utils import extract_layer_index
 
         layer_index = extract_layer_index(layer.layer_name)
+        self.layer_index = layer_index
+        self.full_steps = (
+            self.last_full_layer is None or layer_index <= self.last_full_layer
+        )
         blocks = intermediate_blocks(
             moe.intermediate_size, parallel.tp_size, parallel.tp_rank, layer_index
         )
@@ -206,6 +237,28 @@ class Exl3MoEMethod(FusedMoEMethodBase):
         base, num_wide = divmod(num_blocks, num_ranks)
         if num_wide == 0:
             host_experts = plan_host_experts(layer_index, num_experts, expert_bytes)
+        elif _wide_low_rank_layers() is not None:
+            from vllm.model_executor.layers.fused_moe.expert_banks import (
+                moe_layer_indices,
+            )
+
+            layers = moe_layer_indices()
+
+            def rank_bytes(rank: int, layer: int) -> int:
+                n = len(intermediate_blocks(
+                    moe.intermediate_size, num_ranks, rank, layer
+                ))  # fmt: skip
+                return fixed + per_block * n
+
+            host_experts = plan_host_experts_sized(
+                layer_index,
+                num_experts,
+                {layer: rank_bytes(parallel.tp_rank, layer) for layer in layers},
+                round(
+                    sum(rank_bytes(r, layer) for r in range(num_ranks) for layer in layers)
+                    * num_experts / num_ranks
+                ),
+            )
         else:
             host_experts = plan_host_experts_balanced(
                 layer_index,
@@ -404,7 +457,7 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             and not torch.cuda.is_current_stream_capturing()
         ):
             _stager.ensure_slots(x.device)
-            if _stager.enabled():
+            if _stager.enabled() and _stager.fits(self):
                 banks = [banks[0], _stager.staged(self)]
         for start in range(0, x.shape[0], CHUNK_TOKENS):
             end = min(start + CHUNK_TOKENS, x.shape[0])
@@ -436,6 +489,12 @@ class _HostBankStager:
     the KV cache is sized around them as resident memory. Layers alternate
     slots; with prefetch, the next host-bank layer's copy runs on a copy stream
     into the other slot while this layer computes.
+
+    The slots are sized for the layers that see prefill-sized steps. Past
+    the last KV source layer the decoder runs eager prefill steps on each
+    request's last sliding_window tokens only (bounded replay), below
+    `stage_tokens`; a larger host bank there reads in place if it ever gets
+    a large step.
     """
 
     def __init__(self) -> None:
@@ -470,11 +529,19 @@ class _HostBankStager:
             off += (n + 255) // 256 * 256
         return out
 
+    @staticmethod
+    def _bytes(method: Exl3MoEMethod) -> int:
+        lay = _HostBankStager._layout(method)
+        return lay[-1][1] + lay[-1][2]
+
+    def fits(self, method: Exl3MoEMethod) -> bool:
+        return bool(self._slots) and self._bytes(method) <= self._slots[0].numel()
+
     def ensure_slots(self, device: torch.device) -> None:
         if self._slots:
             return
         size = max(
-            (lay[-1][1] + lay[-1][2] for lay in map(self._layout, self.order)),
+            (self._bytes(m) for m in self.order if m.full_steps),
             default=0,
         )
         self._slots = [
@@ -510,7 +577,7 @@ class _HostBankStager:
             bank = self._copy(method, self._slots[self._slot])
         if self.prefetch():
             i = self.order.index(method) + 1
-            if i < len(self.order):
+            if i < len(self.order) and self.fits(self.order[i]):
                 if self._stream is None:
                     self._stream = torch.cuda.Stream()
                 # The other slot was read by the previous layer, all of whose

@@ -609,6 +609,87 @@ def plan_host_experts(
 
 
 @functools.cache
+def _sized_plan(
+    path: str | None,
+    budget: int,
+    min_gpu: int,
+    layer_bytes: tuple[tuple[int, int], ...],
+    num_experts: int,
+    decode: bool,
+) -> dict[int, list[int]]:
+    """The least-routed (layer, expert) pairs whose bytes (`layer_bytes`:
+    one expert's bytes per layer) fit `budget`, leaving `min_gpu` experts of
+    every layer on the GPU; ties as in `select_host_experts`."""
+    sizes = dict(layer_bytes)
+    if path is None:
+        counts = {layer: [0] * num_experts for layer in sizes}
+    else:
+        counts = check_route_counts(
+            load_route_counts(path, decode=decode), list(sizes), num_experts, path
+        )
+    pairs = sorted(
+        (count, position, layer, expert)
+        for layer, row in counts.items()
+        for position, (count, expert) in enumerate(
+            sorted((c, e) for e, c in enumerate(row))
+        )
+    )
+    room = dict.fromkeys(sizes, max(0, num_experts - min_gpu))
+    chosen: dict[int, list[int]] = {}
+    used = 0
+    smallest = min(sizes.values())
+    for _, _, layer, expert in pairs:
+        if budget - used < smallest:
+            break
+        if room[layer] > 0 and used + sizes[layer] <= budget:
+            chosen.setdefault(layer, []).append(expert)
+            room[layer] -= 1
+            used += sizes[layer]
+    total = sum(sum(row) for row in counts.values())
+    share = sum(counts[layer][e] for layer, es in chosen.items() for e in es)
+    logger.info(
+        "Keeping %d routed experts (%s GiB on this rank) in host memory across "
+        "%d MoE layers; they took %.2f%% of the counted selections.",
+        sum(len(v) for v in chosen.values()),
+        format_gib(used),
+        len(chosen),
+        100 * share / max(total, 1),
+    )
+    return {layer: sorted(experts) for layer, experts in chosen.items()}
+
+
+def plan_host_experts_sized(
+    layer_index: int,
+    num_experts: int,
+    layer_bytes: Mapping[int, int],
+    mean_total_bytes: int,
+) -> list[int]:
+    """`plan_host_experts` for a TP rank whose experts differ in size between
+    layers (`layer_bytes`: this rank's bytes of one expert per MoE layer).
+    Every rank keeps the same GPU bytes of experts: the host budget is
+    `moe_expert_offload_gb` plus this rank's excess over the ranks' mean
+    total (`mean_total_bytes`), filled with the least-routed (layer, expert)
+    pairs. Ranks with different sizes get different host experts."""
+    args = _plan_args(num_experts, max(layer_bytes.values()), None)
+    if args is None or layer_index not in args[4]:
+        return []
+    from vllm.config import get_current_vllm_config
+
+    uva = get_current_vllm_config().offload_config.uva
+    own_total = sum(layer_bytes[layer] for layer in args[4]) * num_experts
+    budget = int(uva.moe_expert_offload_gb * (1 << 30)) + own_total - mean_total_bytes
+    plan = _sized_plan(
+        args[0],
+        max(0, budget),
+        args[2],
+        tuple((layer, layer_bytes[layer]) for layer in args[4]),
+        num_experts,
+        args[6],
+    )
+    return plan.get(layer_index, [])
+
+
+@functools.cache
 def _balanced_split(
     args: tuple,
     layer_index: int,

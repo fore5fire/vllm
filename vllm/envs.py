@@ -237,6 +237,7 @@ if TYPE_CHECKING:
     VLLM_EXL3_OVERLAP_BANKS: bool = True
     VLLM_EXL3_STAGE_PREFETCH: bool = False
     VLLM_EXL3_STAGE_SWITCH: str = ""
+    VLLM_EXL3_WIDE_LOW_RANK_LAYERS: str = ""
     VLLM_DSV41_DENSE_FP8_RESIDENT: bool = False
     VLLM_TP_PAIR_AR_MIN_BYTES: int = 0
     VLLM_TP_PAIR_AR_MAX_CTAS: int = 4
@@ -1847,6 +1848,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Benchmarking: stage EXL3 host banks only while this file exists, and
     # prefetch only while FILE.prefetch exists.
     "VLLM_EXL3_STAGE_SWITCH": lambda: os.getenv("VLLM_EXL3_STAGE_SWITCH", ""),
+    # EXL3 experts whose Hadamard blocks do not split evenly over TP: the
+    # layers (comma-separated) in which the lowest TP ranks hold the extra
+    # blocks; the highest ranks hold them in every other layer. Unset: the
+    # wide ranks rotate with the layer.
+    "VLLM_EXL3_WIDE_LOW_RANK_LAYERS": lambda: os.getenv(
+        "VLLM_EXL3_WIDE_LOW_RANK_LAYERS", ""
+    ),
     # SM80 DeepSeek-V4.1: keep the GEMV-packed MXFP8 linear layers' weights in
     # FP8 and dequantize per step above the GEMV's rows, instead of holding a
     # BF16 copy (about half the dense layers' bytes per GPU).
