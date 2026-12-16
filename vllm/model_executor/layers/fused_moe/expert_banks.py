@@ -46,6 +46,7 @@ def empty_pinned(
     shape: Sequence[int],
     dtype: torch.dtype,
     row_heat: Sequence[int] | None = None,
+    node: int | None = None,
 ) -> torch.Tensor:
     """An uninitialized CPU tensor in page-locked memory of exactly its size.
 
@@ -54,13 +55,27 @@ def empty_pinned(
     #58178): a 0.8 GiB bank would hold 1 GiB of locked memory. Registering a
     plain allocation with CUDA locks only its own pages; they stay registered
     until the tensor's storage is freed.
+
+    `node`: register from that NUMA node's CPUs. Registration faults every
+    page in from the calling thread, so the pages land on its node (while it
+    has room) instead of the node of the caller.
     """
     tensor = torch.empty(tuple(shape), dtype=dtype, device="cpu")
     if row_heat is not None:
         # Placed and registered later, hottest rows first.
         _pending.append((tensor, list(row_heat)))
         return tensor
-    _register_pinned(tensor)
+    if node is None:
+        _register_pinned(tensor)
+        return tensor
+    import os
+
+    affinity = os.sched_getaffinity(0)
+    os.sched_setaffinity(0, _node_cpus(node))
+    try:
+        _register_pinned(tensor)
+    finally:
+        os.sched_setaffinity(0, affinity)
     return tensor
 
 

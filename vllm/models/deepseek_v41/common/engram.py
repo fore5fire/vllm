@@ -1486,11 +1486,20 @@ class ParallelEngramEmbedding(nn.Module):
         # Exact-size page-locked memory: torch's pinned allocator rounds a
         # request up to a power of two, which for a table of tens of GiB is up
         # to as much again.
-        from vllm.model_executor.layers.fused_moe.expert_banks import empty_pinned
+        # On the NUMA node of this rank's host experts (VLLM_EXPERT_BANKS_NUMA):
+        # pinned from the workers' node, the tables would fill it before the
+        # host experts, which the GPUs read far more, are placed.
+        from vllm.model_executor.layers.fused_moe.expert_banks import (
+            empty_pinned,
+            host_numa_node,
+        )
 
+        node = host_numa_node()
         return (
-            empty_pinned((self.part_num_embeddings, self.row_bytes), weight_dtype),
-            empty_pinned((self.part_num_embeddings, scale_dim), torch.uint8),
+            empty_pinned(
+                (self.part_num_embeddings, self.row_bytes), weight_dtype, node=node
+            ),
+            empty_pinned((self.part_num_embeddings, scale_dim), torch.uint8, node=node),
         )
 
     def process_weights_after_loading(self) -> None:
