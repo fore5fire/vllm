@@ -428,8 +428,16 @@ class CudaCommunicator(DeviceCommunicatorBase):
                          for g in ([r[0], r[1]], [r[2], r[3]])]  # fmt: skip
                 cross = [dist.new_group(g, pg_options=opts)
                          for g in ([r[0], r[2]], [r[1], r[3]])]  # fmt: skip
-                self._pair_groups = (pairs[self.rank_in_group // 2],
-                                     cross[self.rank_in_group % 2])  # fmt: skip
+                pair = pairs[self.rank_in_group // 2]
+                if envs.VLLM_TP_PAIR_AR_P2P:
+                    # The first large all-reduce is the profiling run's
+                    # largest: a buffer of half its bytes serves it in one
+                    # pass, larger ones in pieces.
+                    pair = _PairPeerExchange(
+                        pair, input_.numel() * input_.element_size() // 2,
+                        input_.device,
+                    )  # fmt: skip
+                self._pair_groups = (pair, cross[self.rank_in_group % 2])
         return self._pair_groups
 
     @staticmethod
@@ -443,9 +451,14 @@ class CudaCommunicator(DeviceCommunicatorBase):
         half = torch.empty(
             input_.numel() // 2, dtype=input_.dtype, device=input_.device
         )
+        out = torch.empty_like(input_)
+        if isinstance(pair, _PairPeerExchange):
+            pair.reduce_scatter(half, input_.view(-1))
+            dist.all_reduce(half, group=cross)
+            pair.all_gather(out.view(-1), half)
+            return out
         dist.reduce_scatter_tensor(half, input_.view(-1), group=pair)
         dist.all_reduce(half, group=cross)
-        out = torch.empty_like(input_)
         dist.all_gather_into_tensor(out.view(-1), half, group=pair)
         return out
 
@@ -1216,3 +1229,59 @@ class CudaCommunicator(DeviceCommunicatorBase):
             pynccl_comm.batch_isend_irecv(p2p_ops)
         else:
             raise ValueError("No PyNCCL communicator found")
+
+
+class _PairPeerExchange:
+    """Reduce-scatter and all-gather between the two GPUs of an NVLink pair
+    through a symmetric-memory buffer that each maps of the other.
+
+    NCCL runs these on a few CTAs (its buffers grow with its channels, and
+    more channels cost GPU memory the KV pool needs) beside the MoE kernels
+    that hold the SMs, so a 42 MB half took 1-3 ms in the model. Here a rank
+    stages the part its peer needs in its own buffer; the peer adds it with
+    plain loads over NVLink (reduce-scatter) or copies it (all-gather). With
+    two operands the sum has no order, so results equal NCCL's bit for bit.
+    """
+
+    def __init__(self, group, nbytes: int, device: torch.device) -> None:
+        import torch.distributed._symmetric_memory as symm
+
+        nbytes = max(1 << 20, (nbytes + 255) // 256 * 256)
+        self.buf = symm.empty(nbytes, dtype=torch.uint8, device=device)
+        self.handle = symm.rendezvous(self.buf, group.group_name)
+        self.me = self.handle.rank
+        self.peer_buf = self.handle.get_buffer(1 - self.me, (nbytes,), torch.uint8)
+        self.nbytes = nbytes
+
+    def _pieces(self, n: int, dtype: torch.dtype):
+        """(start, end, own buffer view, peer buffer view) per piece of `n`
+        elements that fits the buffer."""
+        size = torch.empty((), dtype=dtype).element_size()
+        step = self.nbytes // size
+        for start in range(0, n, step):
+            end = min(n, start + step)
+            nb = (end - start) * size
+            yield (start, end, self.buf[:nb].view(dtype),
+                   self.peer_buf[:nb].view(dtype))  # fmt: skip
+
+    def reduce_scatter(self, out: torch.Tensor, x: torch.Tensor) -> None:
+        """`out` = the pair's sum of this rank's half of `x`."""
+        n = out.numel()
+        mine, theirs = self.me * n, (1 - self.me) * n
+        for a, b, local, remote in self._pieces(n, x.dtype):
+            local.copy_(x[theirs + a : theirs + b])
+            self.handle.barrier(channel=0)
+            torch.add(x[mine + a : mine + b], remote, out=out[a:b])
+            # The peer has read this buffer before it is written again.
+            self.handle.barrier(channel=0)
+
+    def all_gather(self, out: torch.Tensor, half: torch.Tensor) -> None:
+        """`out` = both ranks' `half`, in rank order."""
+        n = half.numel()
+        mine, theirs = self.me * n, (1 - self.me) * n
+        out[mine : mine + n].copy_(half)
+        for a, b, local, remote in self._pieces(n, half.dtype):
+            local.copy_(half[a:b])
+            self.handle.barrier(channel=0)
+            out[theirs + a : theirs + b].copy_(remote)
+            self.handle.barrier(channel=0)
