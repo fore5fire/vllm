@@ -149,6 +149,82 @@ def intermediate_blocks(
 
 
 @functools.cache
+def _host_experts_index() -> tuple[str, dict[str, str]] | None:
+    """(directory, tensor -> file) of VLLM_EXL3_HOST_EXPERTS_DIR, or None."""
+    import json
+
+    directory = envs.VLLM_EXL3_HOST_EXPERTS_DIR
+    if not directory:
+        return None
+    with open(os.path.join(directory, "model.safetensors.index.json")) as f:
+        return directory, json.load(f)["weight_map"]
+
+
+class _HostExperts:
+    """The host-resident experts of one layer read from
+    VLLM_EXL3_HOST_EXPERTS_DIR instead of the model's checkpoint. They must
+    share one K and one codebook per layer: they form one bank, which one
+    kernel instance reads."""
+
+    def __init__(self, layer: int, experts: list[int]):
+        index = _host_experts_index()
+        assert index is not None
+        self.directory, self.weight_map = index
+        self.layer = layer
+        self.experts = experts
+        self._files: dict[str, Any] = {}
+        ks, cbs = set(), set()
+        for e in experts:
+            for w in ("w1", "w3", "w2"):
+                p = f"layers.{layer}.ffn.experts.{e}.{w}."
+                ks.add(self._slice(p + "trellis").get_shape()[-1] // TILE)
+                cbs.update(c for c in CODEBOOKS if p + c in self.weight_map)
+        if len(ks) != 1 or len(cbs) != 1:
+            raise ValueError(
+                f"{self.directory}: layer {layer} host experts need one K and one "
+                f"codebook, found K {sorted(ks)} codebooks {sorted(cbs)}"
+            )
+        self.bits = ks.pop()
+        self.codebook = cbs.pop()
+
+    def _slice(self, name: str):
+        from safetensors import safe_open
+
+        if name not in self.weight_map:
+            raise KeyError(f"{self.directory} has no {name}")
+        f = self.weight_map[name]
+        if f not in self._files:
+            self._files[f] = safe_open(
+                os.path.join(self.directory, f), framework="pt", device="cpu"
+            )
+        return self._files[f].get_slice(name)
+
+    def load(self, method: Exl3MoEMethod, layer: torch.nn.Module) -> None:
+        """Fill the host bank tensors and the GPU `suh` rows of these experts
+        with this rank's slices."""
+        layout, host = method._layout, method._host.tensors
+        assert layout is not None
+        i0, i1 = method.inter_start, method.inter_start + method.inter
+        t0, t1 = i0 // TILE, i1 // TILE
+        n = t1 - t0
+        for e in self.experts:
+            h = layout.host_index[e]
+            p = f"layers.{self.layer}.ffn.experts.{e}."
+            for slab, w in ((0, "w1"), (1, "w3")):
+                host["w13_trellis"][h, :, slab * n : (slab + 1) * n].copy_(
+                    self._slice(p + w + ".trellis")[:, t0:t1]
+                )
+                host["w13_svh"][h, slab * method.inter : (slab + 1) * method.inter].copy_(
+                    self._slice(p + w + ".svh")[i0:i1]
+                )
+                layer.w13_suh.data[e, slab].copy_(self._slice(p + w + ".suh")[:])
+            host["w2_trellis"][h].copy_(self._slice(p + "w2.trellis")[t0:t1])
+            host["w2_svh"][h].copy_(self._slice(p + "w2.svh")[:])
+            layer.w2_suh.data[e].copy_(self._slice(p + "w2.suh")[i0:i1])
+        self._files.clear()
+
+
+@functools.cache
 def _wide_low_rank_layers() -> frozenset[int] | None:
     """VLLM_EXL3_WIDE_LOW_RANK_LAYERS as a set, None when unset.
 
@@ -278,6 +354,18 @@ class Exl3MoEMethod(FusedMoEMethodBase):
         heat = host_row_heat(layer_index, num_experts, expert_bytes, host_experts)
         self._layout = layout
         device = torch.get_default_device()
+        # Placement above uses the model's own expert size, so another host
+        # copy keeps the same host experts.
+        self._host_src = (
+            _HostExperts(layer_index, sorted(host_experts))
+            if layout.num_host and _host_experts_index() is not None
+            else None
+        )
+        host_shapes = dict(shapes)
+        if self._host_src is not None:
+            hw = self._host_src.bits * TILE
+            host_shapes["w13_trellis"] = ((h_tiles, 2 * i_tiles, hw), torch.int16)
+            host_shapes["w2_trellis"] = ((i_tiles, h_tiles, hw), torch.int16)
 
         for name, (shape, dtype) in shapes.items():
             param = torch.nn.Parameter(
@@ -289,7 +377,9 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             if layout.num_host and device.type != "meta":
                 # Loaded in place (every byte is written): the kernel reads
                 # the checkpoint layout.
-                host = empty_pinned((layout.num_host, *shape), dtype, heat)
+                host = empty_pinned(
+                    (layout.num_host, *host_shapes[name][0]), dtype, heat
+                )
                 self._host.tensors[name] = host
         # Every expert's input scales stay on the GPU (module docstring).
         for name, shape in (
@@ -329,6 +419,12 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             if kind in CODEBOOKS:
                 return True if return_success else None
             if kind == "suh":
+                if (
+                    self._host_src is not None
+                    and self._layout is not None
+                    and self._layout.host_index[expert_id] >= 0
+                ):
+                    return True if return_success else None
                 if slab is None:
                     param.data[expert_id].copy_(loaded_weight[i0:i1])
                 else:
@@ -344,6 +440,8 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             index = self._layout.gpu_index[expert_id]
             target = param.data
             if index < 0:
+                if self._host_src is not None:
+                    return True if return_success else None
                 index = self._layout.host_index[expert_id]
                 target = self._host.get(name)
             if kind == "trellis":
@@ -379,15 +477,16 @@ class Exl3MoEMethod(FusedMoEMethodBase):
         assert layout is not None
 
         def bank_tensors(src: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-            # The kernel reads K = 3 trellis tiles as stored: int32 views.
+            # The kernel reads K = 3 (and K = 2) trellis tiles as stored:
+            # int32 views.
             w13, w2 = src["w13_trellis"], src["w2_trellis"]
             e = w13.shape[0]
             return {
                 "w13": w13.view(torch.int32).view(
-                    e, w13.shape[1], w13.shape[2] // 4, 4, 24
+                    e, w13.shape[1], w13.shape[2] // 4, 4, w13.shape[3] // 2
                 ),
                 "w2": w2.view(torch.int32).view(
-                    e, w2.shape[1], w2.shape[2] // 4, 4, 24
+                    e, w2.shape[1], w2.shape[2] // 4, 4, w2.shape[3] // 2
                 ),
                 "svh13": src["w13_svh"],
                 "svh2": src["w2_svh"],
@@ -399,12 +498,22 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             ExpertBank(bank_tensors(params), expert_map_of(gpu_ids, layout.num_experts))
         ]
         if layout.num_host:
+            if self._host_src is not None:
+                self._host_src.load(self, layer)
             host = bank_tensors(self._host.tensors)
-            self.banks.append(
-                host_bank_from_cpu(
-                    host, layout.host_experts, layout.num_experts, device
-                )
+            bank = host_bank_from_cpu(
+                host, layout.host_experts, layout.num_experts, device
             )
+            if self._host_src is not None:
+                bank.codebook = CODEBOOKS[self._host_src.codebook]
+                logger.info_once(
+                    "EXL3 host experts from %s: K=%d, %s",
+                    self._host_src.directory,
+                    self._host_src.bits,
+                    self._host_src.codebook,
+                )
+                self._host_src = None
+            self.banks.append(bank)
         self._host.release(free=False)
         if len(self.banks) > 1:
             layer.expert_banks = tuple(self.banks)
@@ -564,7 +673,7 @@ class _HostBankStager:
             view = slot[off : off + n].view(t.dtype).view(t.shape)
             view.copy_(bank.host[name], non_blocking=True)
             tensors[name] = view
-        return ExpertBank(tensors, bank.expert_map)
+        return ExpertBank(tensors, bank.expert_map, codebook=bank.codebook)
 
     def staged(self, method: Exl3MoEMethod) -> ExpertBank:
         cur = torch.cuda.current_stream()
@@ -677,9 +786,12 @@ def exl3_moe_banks(
     C.moe_had_in(x.contiguous(), suh13, ids, xh)
     gu = torch.empty((slots, 2 * inter), **f16)
 
+    def cb(bank):
+        return codebook if bank.codebook is None else bank.codebook
+
     def gemm1(bank, routing, scratch):
         C.moe_gemm(xh, bank["w13"], gu, bank["svh13"], *routing, block, inter,
-                   codebook, scratch=scratch)  # fmt: skip
+                   cb(bank), scratch=scratch)  # fmt: skip
 
     _run_banks(banks, routings, gemm1)
     act = torch.empty((slots, inter), **f16)
@@ -688,7 +800,7 @@ def exl3_moe_banks(
     yd = xh[:slots]  # the gate slab is dead after the first GEMMs
 
     def gemm2(bank, routing, scratch):
-        C.moe_gemm(xd, bank["w2"], yd, bank["svh2"], *routing, block, 0, codebook,
+        C.moe_gemm(xd, bank["w2"], yd, bank["svh2"], *routing, block, 0, cb(bank),
                    scratch=scratch)  # fmt: skip
 
     _run_banks(banks, routings, gemm2)

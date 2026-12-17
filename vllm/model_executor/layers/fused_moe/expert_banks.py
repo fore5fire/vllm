@@ -250,6 +250,9 @@ class ExpertBank:
     # The pinned CPU tensors behind host-resident (UVA) tensors, by the same
     # names; None when the bank is in GPU memory.
     host: dict[str, torch.Tensor] | None = None
+    # Kernel-defined format id where banks of one layer differ (EXL3: the
+    # codebook); None: the layer's own.
+    codebook: int | None = None
 
     def __getitem__(self, name: str) -> torch.Tensor:
         return self.tensors[name]

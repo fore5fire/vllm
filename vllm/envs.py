@@ -238,6 +238,7 @@ if TYPE_CHECKING:
     VLLM_EXL3_STAGE_PREFETCH: bool = False
     VLLM_EXL3_STAGE_SWITCH: str = ""
     VLLM_EXL3_WIDE_LOW_RANK_LAYERS: str = ""
+    VLLM_EXL3_HOST_EXPERTS_DIR: str = ""
     VLLM_EXL3_FUSED_ALIGN: bool = True
     VLLM_DSV41_DENSE_FP8_RESIDENT: bool = False
     VLLM_TP_PAIR_AR_MIN_BYTES: int = 0
@@ -1856,6 +1857,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_EXL3_WIDE_LOW_RANK_LAYERS": lambda: os.getenv(
         "VLLM_EXL3_WIDE_LOW_RANK_LAYERS", ""
     ),
+    # A second EXL3 checkpoint with the same expert tensor names whose copies
+    # of the host-resident routed experts (e.g. at a lower K) replace the
+    # model's own in the host bank. Empty: the model's own.
+    "VLLM_EXL3_HOST_EXPERTS_DIR": lambda: os.getenv("VLLM_EXL3_HOST_EXPERTS_DIR", ""),
     # Align both banks of a two-bank EXL3 MoE layer in one kernel
     # (moe_align_banks.py) for decode-sized steps.
     "VLLM_EXL3_FUSED_ALIGN": lambda: os.getenv("VLLM_EXL3_FUSED_ALIGN", "1") == "1",
