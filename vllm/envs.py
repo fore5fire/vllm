@@ -16,6 +16,9 @@ if TYPE_CHECKING:
     VLLM_RPC_BASE_PATH: str = tempfile.gettempdir()
     VLLM_USE_MODELSCOPE: bool = False
     VLLM_USE_FASTOKENS: bool = False
+    VLLM_PREFILL_DECODE_TARGET_TPS: float = 0.0
+    VLLM_PREFILL_DECODE_MAX_STEPS: int = 32
+    VLLM_PREFILL_DECODE_TARGET_FILE: str = ""
     VLLM_RINGBUFFER_WARNING_INTERVAL: int = 60
     VLLM_NCCL_SO_PATH: str | None = None
     LD_LIBRARY_PATH: str | None = None
@@ -776,6 +779,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (`hf`, `deepseek_v32`, `deepseek_v4`, …). The `fastokens`
     # Python package (>= 0.3.6) must be installed.
     "VLLM_USE_FASTOKENS": lambda: bool(int(os.getenv("VLLM_USE_FASTOKENS", "0"))),
+    # Decode rate (tokens/s per decoding request) the scheduler keeps up beside
+    # prefill chunks by holding them back; 0 alternates one prefill step with
+    # one decode step.
+    "VLLM_PREFILL_DECODE_TARGET_TPS": lambda: float(
+        os.getenv("VLLM_PREFILL_DECODE_TARGET_TPS", "0")
+    ),
+    # At most this many decode-only steps between two prefill chunks, so a
+    # target the decodes cannot reach does not stop prefills.
+    "VLLM_PREFILL_DECODE_MAX_STEPS": lambda: int(
+        os.getenv("VLLM_PREFILL_DECODE_MAX_STEPS", "32")
+    ),
+    # A file holding "TARGET_TPS [MAX_STEPS]" that overrides both while it
+    # exists, re-read every second: to compare settings on one server.
+    "VLLM_PREFILL_DECODE_TARGET_FILE": lambda: os.getenv(
+        "VLLM_PREFILL_DECODE_TARGET_FILE", ""
+    ),
     # Interval in seconds to log a warning message when the ring buffer is full
     "VLLM_RINGBUFFER_WARNING_INTERVAL": lambda: int(
         os.environ.get("VLLM_RINGBUFFER_WARNING_INTERVAL", "60")
