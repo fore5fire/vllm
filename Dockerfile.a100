@@ -1,0 +1,14 @@
+# Fast (~30s) A100 / GA100 (sm_80) Docker build for Mistral 5 Nano (NemoChonk).
+# Layers the fork's Python sources (including all sm_80 Triton kernels and
+# optimizations) onto the stock vLLM nightly image for base commit 5443de9,
+# avoiding a full C++/CUDA rebuild while preserving all compiled extensions.
+#
+# Build:
+#   docker build -f Dockerfile.a100 -t mistral5-vllm-a100:sm80-r6 .
+FROM vllm/vllm-openai:nightly-5443de9e975463966b139b7d0432f074b3f0cfc2
+
+RUN uv pip install --system --prerelease=allow 'mistral_common[image]>=2.0.0rc1'
+
+# Overlay only the Python package tree; compiled .so extensions in the base
+# image are preserved (vllm/*.so is excluded via .dockerignore).
+COPY vllm/ /usr/local/lib/python3.14/dist-packages/vllm/
