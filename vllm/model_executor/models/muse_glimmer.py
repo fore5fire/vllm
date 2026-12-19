@@ -1408,8 +1408,13 @@ class MuseGlimmerMLP(nn.Module):
         self.act_fn = SiluAndMul()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+        apply_gated = getattr(self.gate_up_proj.quant_method, "apply_gated", None)
+        if apply_gated is not None:
+            # SwiGLU in the GEMM epilogue: the 2F-wide gate/up never reaches memory.
+            x = apply_gated(self.gate_up_proj, x)
+        else:
+            gate_up, _ = self.gate_up_proj(x)
+            x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
 
