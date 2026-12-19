@@ -435,6 +435,12 @@ def _lazy_init() -> None:
 
 
 def get_num_sms() -> int:
+    from vllm.utils.mqa_logits_torch import use_torch_mqa_logits
+
+    if use_torch_mqa_logits():
+        # DeepGEMM queries the SM count through its JIT, which needs a recent
+        # nvcc; below sm_90 no DeepGEMM kernel consumes the value.
+        return torch.cuda.get_device_properties().multi_processor_count
     _lazy_init()
     dg = _import_deep_gemm()
     if dg is None:
