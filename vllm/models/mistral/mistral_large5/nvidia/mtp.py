@@ -568,8 +568,12 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
             or weight.ndim != 2
             or weight.shape[1] % 128
             or weight.shape[0] % 64
-            # One rank only: the copy's logits are not gathered across ranks.
-            or getattr(self.lm_head, "tp_size", 1) != 1
+            # A prefix shortlist names global vocab rows, which a vocab-parallel
+            # shard does not hold; quantized copies of a shard are gathered.
+            or (
+                getattr(self.lm_head, "tp_size", 1) != 1
+                and (mode == "bf16" or os.environ.get("VLLM_MTP_DRAFT_SHORTLIST", "").strip())
+            )
             or getattr(self.lm_head, "bias", None) is not None
         ):
             if mode != "bf16" or os.environ.get("VLLM_MTP_DRAFT_SHORTLIST", "").strip():
@@ -755,6 +759,13 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
             else:
                 apply_int4, wtype = fn
                 logits = apply_int4(hidden_states, weight, scale, zp, None, wtype, n, k)
+            if getattr(self.lm_head, "tp_size", 1) != 1:
+                # Each rank holds a vocab shard of the copy; drafting needs the
+                # full row, gathered the same way as the target logits.
+                logits = self.logits_processor._gather_logits(logits)
+                if logits is None:
+                    return None
+                return logits[..., : self.logits_processor.org_vocab_size]
             return logits[..., :out_vocab]
         return self.logits_processor(self.lm_head, hidden_states)
 
