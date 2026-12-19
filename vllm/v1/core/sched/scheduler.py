@@ -898,6 +898,22 @@ class Scheduler(SchedulerInterface):
 
         scheduled_new_reqs: list[Request] = []
         scheduled_running_reqs: list[Request] = []
+        # Decode cohort cap (VLLM_PP_DECODE_COHORT_BALANCE): a request becomes
+        # eligible again `decode_stagger` steps after its last decode, so the
+        # running decodes split into that many cohorts, sized by when their
+        # prompts finished. Capping each step at an equal share moves the
+        # surplus of a large cohort into the next step's smaller one.
+        decode_cap: int | None = None
+        num_scheduled_decodes = 0
+        stagger = getattr(self, "decode_stagger", 1)
+        if envs.VLLM_PP_DECODE_COHORT_BALANCE and self.use_pp and stagger > 1:
+            num_decoding = sum(
+                1
+                for r in self.running
+                if r.num_computed_tokens >= r.num_prompt_tokens
+                and not self._needs_no_more_steps(r)
+            )
+            decode_cap = -(-num_decoding // stagger)
         preempted_reqs: list[Request] = []
 
         iteration_details = None
@@ -974,6 +990,15 @@ class Scheduler(SchedulerInterface):
             if self.current_step < request.next_decode_eligible_step:
                 # PP+async: enforce `pp_size` steps between same-req decodes
                 # to match worker-side sampled-tokens broadcast slot ring cadence.
+                req_index += 1
+                continue
+
+            is_decode = request.num_computed_tokens >= request.num_prompt_tokens
+            if (
+                decode_cap is not None
+                and is_decode
+                and num_scheduled_decodes >= decode_cap
+            ):
                 req_index += 1
                 continue
 
@@ -1133,6 +1158,11 @@ class Scheduler(SchedulerInterface):
                                 )
                             scheduled_running_reqs.remove(preempted_req)
                             restored = num_scheduled_tokens.pop(preempted_req_id)
+                            if (
+                                preempted_req.num_computed_tokens
+                                >= preempted_req.num_prompt_tokens
+                            ):
+                                num_scheduled_decodes -= 1
                             token_budget += restored
                             input_budget += restored + draft_slots
                             req_to_new_blocks.pop(preempted_req_id)
@@ -1186,6 +1216,8 @@ class Scheduler(SchedulerInterface):
             request_id = request.request_id
             req_to_new_blocks[request_id] = new_blocks
             num_scheduled_tokens[request_id] = num_new_tokens
+            if is_decode:
+                num_scheduled_decodes += 1
             token_budget -= num_new_tokens
             input_budget -= num_new_tokens + draft_slots
             req_index += 1
