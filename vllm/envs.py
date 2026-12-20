@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     VLLM_RPC_BASE_PATH: str = tempfile.gettempdir()
     VLLM_USE_MODELSCOPE: bool = False
     VLLM_USE_FASTOKENS: bool = False
+    VLLM_LOGITS_GATHER_CHUNK_ROWS: int = 0
     VLLM_PROMPT_LOGPROBS_CHUNK_ROWS: int = 0
     VLLM_PREFILL_DECODE_TARGET_TPS: float = 0.0
     VLLM_PREFILL_DECODE_MAX_STEPS: int = 32
@@ -781,6 +782,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (`hf`, `deepseek_v32`, `deepseek_v4`, …). The `fastokens`
     # Python package (>= 0.3.6) must be installed.
     "VLLM_USE_FASTOKENS": lambda: bool(int(os.getenv("VLLM_USE_FASTOKENS", "0"))),
+    # All-gather vocab-parallel logits this many rows at a time into a
+    # preallocated output instead of in one collective, which holds the
+    # rank-major gather buffer and its reordered copy at full size together
+    # (5x the local shard at peak; 3x plus two chunks this way). Same values.
+    # 0 keeps the single collective.
+    "VLLM_LOGITS_GATHER_CHUNK_ROWS": lambda: int(
+        os.getenv("VLLM_LOGITS_GATHER_CHUNK_ROWS", "0")
+    ),
     # Rows per lm_head call when computing prompt logprobs, splitting each
     # 1024-row chunk: the full-vocab logits of one chunk are the largest
     # transient of a prompt-logprobs step. 0 keeps 1024-row chunks.

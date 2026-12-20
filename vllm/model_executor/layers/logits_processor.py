@@ -8,8 +8,10 @@ from functools import cache
 import torch
 import torch.nn.functional as F
 
+import vllm.envs as envs
 from vllm.config import get_current_vllm_config
 from vllm.distributed import (
+    get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_gather,
 )
@@ -51,6 +53,27 @@ def _topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
     if impl is None or not scores.is_cuda:
         return torch.topk(scores, k, dim=-1)
     return impl(scores, k, sorted=True, deterministic=True)
+
+
+def _all_gather_vocab_in_row_chunks(
+    logits: torch.Tensor, chunk_rows: int
+) -> torch.Tensor:
+    """All-gather vocab-sharded logits [rows, vocab / tp] into [rows, vocab],
+    `chunk_rows` rows per collective.
+
+    A whole-tensor gather along the vocab dim keeps the shard, the rank-major
+    gather buffer and its column-reordered copy alive together: five shard
+    sizes. Gathering by rows into the preallocated output keeps three plus two
+    chunk-sized buffers, and moves the same values to the same places.
+    """
+    logits = logits.contiguous()
+    num_rows, shard_size = logits.shape
+    tp_size = get_tensor_model_parallel_world_size()
+    out = logits.new_empty(num_rows, shard_size * tp_size)
+    for start in range(0, num_rows, chunk_rows):
+        end = min(start + chunk_rows, num_rows)
+        out[start:end] = tensor_model_parallel_all_gather(logits[start:end], dim=-1)
+    return out
 
 
 # --8<-- [start:logits_processor]
@@ -125,6 +148,14 @@ class LogitsProcessor(PluggableLayer):
 
     def _gather_logits(self, logits: torch.Tensor) -> torch.Tensor:
         """gather/all-gather the logits tensor across model parallel group."""
+        chunk_rows = envs.VLLM_LOGITS_GATHER_CHUNK_ROWS
+        if (
+            chunk_rows > 0
+            and self.use_all_gather
+            and logits.dim() == 2
+            and logits.shape[0] > chunk_rows
+        ):
+            return _all_gather_vocab_in_row_chunks(logits, chunk_rows)
         if self.use_all_gather:
             # Gather is not supported for some devices such as TPUs.
             # Use all-gather instead.
