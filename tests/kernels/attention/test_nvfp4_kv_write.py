@@ -90,3 +90,26 @@ def test_mismatch_rate_vs_flashinfer():
     diff = [(a != b).float().mean().item() for a, b in zip(ours, fi)]
     print("flashinfer mismatch fraction (k codes, v codes, k scales, v scales):", diff)
     assert max(diff) < 1e-2
+
+
+def test_twin_matches_executorch_reference():
+    """The torch twin against ExecuTorch's own `nvfp4_kv_quantize_reference`, the
+    quantizer Muse Glimmer's KV cache is trained with. Set EXECUTORCH_NVFP4_KV to
+    the path of ExecuTorch's backends/cuda/triton/kernels/nvfp4_kv.py."""
+    import importlib.util
+    import os
+
+    path = os.environ.get("EXECUTORCH_NVFP4_KV")
+    if not path or not os.path.exists(path):
+        pytest.skip("EXECUTORCH_NVFP4_KV not set")
+    spec = importlib.util.spec_from_file_location("et_nvfp4_kv", path)
+    et = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(et)
+    k, v = _inputs(4096, seed=3)
+    rows = torch.cat([k, v, _inputs(3)[1]]).flatten(0, 1)
+    tiny = torch.randn(64, D, device="cuda") * 1e-3  # block amax under the 2^-9 scale floor
+    rows = torch.cat([rows, tiny.bfloat16()])
+    codes, scales = nvfp4_kv_reference(rows)
+    et_codes, et_scales = et.nvfp4_kv_quantize_reference(rows)
+    assert torch.equal(codes, et_codes)
+    assert torch.equal(scales.view(torch.uint8), et_scales)
