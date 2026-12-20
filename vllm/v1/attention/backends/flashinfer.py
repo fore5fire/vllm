@@ -2409,6 +2409,10 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 kv_lens_decode_cpu = get_seq_lens(
                     paged_kv_indptr_cpu, paged_kv_last_page_len_cpu, page_size
                 )
+                if q_len_per_req > 1:
+                    # Live verify steps always hold their q_len tokens in the
+                    # cache already; CUDA-graph capture dummies (kv_len 1) do not.
+                    kv_lens_decode_cpu = kv_lens_decode_cpu.clamp_min(q_len_per_req)
                 if PIN_MEMORY:
                     kv_lens_decode_cpu = kv_lens_decode_cpu.pin_memory()
                 fast_plan_decode(

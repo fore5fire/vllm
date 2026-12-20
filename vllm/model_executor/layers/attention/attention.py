@@ -738,6 +738,17 @@ class Attention(nn.Module, AttentionLayerBase):
                 # (UltraQuant, TurboQuant) the hybrid block is sized from the
                 # target alone, so fit the draft page inside the hybrid page.
                 shared_page = hybrid_page
+            if (
+                self.is_draft_layer
+                and shared_page is None
+                and (skip_page := vllm_config.cache_config.skip_page_size_padded)
+                is not None
+                and sw_per_token * block_size > skip_page
+            ):
+                # Likewise under a packed primary KV dtype with higher-precision
+                # padded specs (e.g. NVFP4 full attention, BF16 sliding window):
+                # a wider draft page would pad every target page up to it.
+                shared_page = skip_page
             page_budget = shared_page or sw_per_token * block_size
             sw_block_size = _largest_kernel_block_within(
                 self.attn_backend,
