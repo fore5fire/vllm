@@ -29,6 +29,11 @@ from vllm.triton_utils import tl, triton
 FAST_TOPK_DENSE = 8192
 FAST_TOPK_TARGET = 4096
 FAST_TOPK_SAMPLES = 16384
+# Contiguous positions per cutoff sample. High indexer scores cluster, so long
+# runs make neighbouring samples near-duplicates: at 32, ~10% of real 576K-token
+# rows drew a cutoff that admitted fewer than k positions and fell back to the
+# whole-row select (~1 ms); at 8 none of the same rows did.
+_CUTOFF_SEGMENT = 8
 # Filter programs interleave a row in segments, so a cluster of high scores
 # spreads evenly over the programs' private staging slots.
 _STAGING = 16384
@@ -409,7 +414,7 @@ def fast_topk(
         TARGET=FAST_TOPK_TARGET,
         DENSE=FAST_TOPK_DENSE,
         SAMPLES=FAST_TOPK_SAMPLES,
-        SEGMENT=32,
+        SEGMENT=_CUTOFF_SEGMENT,
         num_warps=_CUTOFF_WARPS,
     )
     _filter_kernel[(num_rows, programs)](
