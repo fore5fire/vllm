@@ -97,6 +97,17 @@ if TYPE_CHECKING:
 MXFP4_BLOCK_SIZE = 32
 
 
+def _use_cutedsl_dcp_merge() -> bool:
+    """Whether the DCP top-k merge takes the CuteDSL path. Its selector targets
+    Hopper/Blackwell; elsewhere the merge packs (score, global id) into
+    sortable int64 keys and selects with torch.topk, which runs on any GPU."""
+    return (
+        current_platform.is_cuda()
+        and current_platform.has_device_capability(90)
+        and has_cutedsl()
+    )
+
+
 def _assert_cutedsl_dcp_merge_supported(
     logits: torch.Tensor,
     topk_indices: torch.Tensor,
@@ -174,7 +185,7 @@ def _merge_dcp_topk_global(
     if dcp_world_size <= 1:
         return
 
-    if current_platform.is_rocm():
+    if not _use_cutedsl_dcp_merge():
         from vllm.model_executor.kernels.attention.dsa.dcp_indexer_rocm import (
             pack_dcp_candidates,
             select_dcp_candidates,
@@ -1540,8 +1551,7 @@ class SparseAttnIndexer(CustomOp):
             and not self.use_pcp
             and parallel_config.dcp_comm_backend == "a2a"
             and not parallel_config.use_ubatching
-            and current_platform.is_cuda()
-            and has_cutedsl()
+            and _use_cutedsl_dcp_merge()
         ):
             from vllm.v1.attention.ops.dcp import get_dcp_workspace_max_num_tokens
 
@@ -1596,7 +1606,7 @@ class SparseAttnIndexer(CustomOp):
                     ),
                 )
 
-            if self.dcp_world_size > 1 and current_platform.is_cuda() and has_cutedsl():
+            if self.dcp_world_size > 1 and _use_cutedsl_dcp_merge():
                 from vllm.model_executor.kernels.attention.dsa.dcp_indexer_cutedsl import (  # noqa: E501
                     _PACK_DCP_TOPK_CANDIDATES_KERNEL,
                     _STABLE_TOPK_FROM_GATHERED_CANDIDATES_KERNEL,
