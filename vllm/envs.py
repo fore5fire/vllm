@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     VLLM_RPC_BASE_PATH: str = tempfile.gettempdir()
     VLLM_USE_MODELSCOPE: bool = False
     VLLM_USE_FASTOKENS: bool = False
+    VLLM_PROMPT_LOGPROBS_CHUNK_ROWS: int = 0
     VLLM_PREFILL_DECODE_TARGET_TPS: float = 0.0
     VLLM_PREFILL_DECODE_MAX_STEPS: int = 32
     VLLM_PREFILL_DECODE_TARGET_FILE: str = ""
@@ -780,6 +781,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (`hf`, `deepseek_v32`, `deepseek_v4`, …). The `fastokens`
     # Python package (>= 0.3.6) must be installed.
     "VLLM_USE_FASTOKENS": lambda: bool(int(os.getenv("VLLM_USE_FASTOKENS", "0"))),
+    # Rows per lm_head call when computing prompt logprobs, splitting each
+    # 1024-row chunk: the full-vocab logits of one chunk are the largest
+    # transient of a prompt-logprobs step. 0 keeps 1024-row chunks.
+    "VLLM_PROMPT_LOGPROBS_CHUNK_ROWS": lambda: int(
+        os.getenv("VLLM_PROMPT_LOGPROBS_CHUNK_ROWS", "0")
+    ),
     # Decode rate (tokens/s per decoding request) the scheduler keeps up beside
     # prefill chunks by holding them back; 0 alternates one prefill step with
     # one decode step.

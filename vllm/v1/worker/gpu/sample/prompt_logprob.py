@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
+import vllm.envs as envs
 from vllm.config.model import LogprobsMode
 from vllm.sampling_params import SamplingParams
 from vllm.triton_utils import tl, triton
@@ -21,6 +22,33 @@ CHUNK_SIZE = 1024
 # Cap rows x k per torch.topk call, whose workspace grows with both (~5.5 GiB
 # for 1024 rows at a 152k vocab). Only splits chunks when k is very large.
 TOPK_MAX_ELEMENTS = 64 << 20
+# Smallest piece VLLM_PROMPT_LOGPROBS_CHUNK_ROWS splits a chunk into. cuBLAS
+# picks other kernels, with other rounding, for very short GEMMs; on the
+# lm_head shapes measured, GEMMs of 17 rows or more gave every row the same
+# bits as a CHUNK_SIZE-row GEMM.
+MIN_SPLIT_ROWS = 32
+
+
+def _row_chunks(lo: int, hi: int) -> list[tuple[int, int]]:
+    """[start, end) pieces of rows lo..hi for the lm_head GEMM.
+
+    CHUNK_SIZE-row chunks, each split into VLLM_PROMPT_LOGPROBS_CHUNK_ROWS-row
+    pieces when that is set. A piece shorter than MIN_SPLIT_ROWS joins the one
+    before it, so every row is computed by a GEMM of the same height class as
+    without the split: one too short to split keeps its own height.
+    """
+    split = envs.VLLM_PROMPT_LOGPROBS_CHUNK_ROWS
+    pieces: list[tuple[int, int]] = []
+    for a in range(lo, hi, CHUNK_SIZE):
+        b = min(a + CHUNK_SIZE, hi)
+        if split <= 0 or b - a <= split:
+            pieces.append((a, b))
+            continue
+        starts = list(range(a, b, max(split, MIN_SPLIT_ROWS)))
+        if b - starts[-1] < MIN_SPLIT_ROWS:
+            starts.pop()
+        pieces.extend(zip(starts, starts[1:] + [b]))
+    return pieces
 
 
 @dataclass(slots=True)
@@ -106,8 +134,7 @@ class PromptLogprobsWorker:
             lo = max(start, chunk_start)
             hi = min(chunk_end, prompt_len - 1)
             base = int(input_batch.query_start_loc_np[i]) - chunk_start
-            for a in range(lo, hi, CHUNK_SIZE):
-                b = min(a + CHUNK_SIZE, hi)
+            for a, b in _row_chunks(lo, hi):
                 logits = logits_fn(hidden_states[base + a : base + b])
                 ids = req.token_ids[a - start : b - start]
                 req.scores[a - start : b - start] = (
@@ -302,8 +329,7 @@ def compute_prompt_logprobs_with_chunking(
     ranks: torch.Tensor | None = None
     logits_mode = logprobs_mode in ("raw_logits", "processed_logits")
     prompt_token_ids = prompt_token_ids.to(torch.int64)
-    for start_idx in range(0, num_tokens, CHUNK_SIZE):
-        end_idx = start_idx + CHUNK_SIZE
+    for start_idx, end_idx in _row_chunks(0, num_tokens):
         # NOTE(woosuk): logits_fn can be slow because it involves all-gather.
         prompt_logits = logits_fn(prompt_hidden_states[start_idx:end_idx])
         vocab_size = prompt_logits.shape[-1]
