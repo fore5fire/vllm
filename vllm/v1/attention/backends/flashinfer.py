@@ -97,6 +97,7 @@ from vllm.v1.attention.ops.dcp import (
     mask_dcp_empty_shards_,
 )
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
+from vllm.v1.attention.ops.nvfp4_kv_write import nvfp4_kv_write
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
@@ -3380,6 +3381,15 @@ class FlashInferImpl(AttentionImpl):
                 data, scales, kv_layout = _nvfp4_kv_views(
                     kv_cache, self.num_kv_heads, self.head_size
                 )
+                if layer._k_scale_float == 1.0 and layer._v_scale_float == 1.0:
+                    # Unit global scale: the block quantizer NVFP4-KV models
+                    # are trained with, bit for bit (FlashInfer's divides).
+                    if kv_layout == "NHD":
+                        # The views come as FlashInfer reads NHD pages, [B, N, H, C].
+                        data = tuple(t.transpose(1, 2) for t in data)
+                        scales = tuple(t.transpose(1, 2) for t in scales)
+                    nvfp4_kv_write(key, value, slot_mapping, data, scales)
+                    return
                 nvfp4_quantize_append_paged_kv_cache_with_slot_mapping(
                     key,
                     value,

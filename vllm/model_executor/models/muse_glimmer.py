@@ -35,6 +35,7 @@ import bisect
 import inspect
 import itertools
 import math
+import os
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from functools import cached_property
@@ -113,6 +114,11 @@ from .utils import (
     maybe_prefix,
 )
 from .vision import get_fp8_padded_hidden_size, is_vit_use_data_parallel
+
+
+# Global (NoPE) layers' K and V rounded through NVFP4 before a BF16 cache: the
+# reference the NVFP4 KV cache's attention is compared against.
+_KV_FAKE_QUANT = os.environ.get("VLLM_GLIMMER_KV_FAKE_QUANT", "0") == "1"
 
 
 def _text_config(config):
@@ -1523,6 +1529,13 @@ class MuseGlimmerAttention(nn.Module):
 
         if self.rotary_emb is not None:
             q, k = self.rotary_emb(positions, q, k)
+        elif _KV_FAKE_QUANT:
+            from vllm.v1.attention.ops.nvfp4_kv_write import nvfp4_kv_fake_quant
+
+            k = nvfp4_kv_fake_quant(k.view(-1, self.num_kv_heads, self.head_dim))
+            k = k.view(-1, self.kv_size)
+            v = nvfp4_kv_fake_quant(v.view(-1, self.num_kv_heads, self.head_dim))
+            v = v.reshape(-1, self.kv_size)
 
         attn_output = self.attn(q, k, v)
 
