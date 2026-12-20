@@ -564,6 +564,17 @@ class Scheduler(SchedulerInterface):
         self._duty_since: float | None = None
         self._duty_steps = 0
         self._duty_base: dict[str, tuple[float, int]] = {}
+        # Prefill tails up to this many uncached tokens pass the hold: they are
+        # one short step, and holding them makes a cached turn wait like a
+        # cold prompt.
+        self.prefill_hold_exempt_tokens = envs.VLLM_PREFILL_HOLD_EXEMPT_TOKENS
+        # A waiting request whose chunk does not fit the step's leftover budget
+        # is passed over instead of blocking the queue behind it.
+        self.skip_unfit_waiting = envs.VLLM_SCHED_SKIP_UNFIT_WAITING
+        # Budget a long running prefill leaves for other prefills; see
+        # _prefill_yield_cap.
+        self.prefill_yield_tokens = envs.VLLM_PREFILL_YIELD_TOKENS
+        self._prefill_budget_starved = False
 
     def _prefill_duty_hold(self) -> bool:
         """Whether to hold prefill chunks this step so the decoding requests
@@ -586,7 +597,9 @@ class Scheduler(SchedulerInterface):
         now = time.monotonic()
         hold = False
         for request in self.running:
-            if request.is_prefill_chunk:
+            if request.is_prefill_chunk or self._needs_no_more_steps(request):
+                # A request that takes no more steps cannot catch up, and would
+                # hold every chunk for the whole MAX_STEPS.
                 continue
             base = self._duty_base.get(request.request_id)
             if base is None:
@@ -597,6 +610,29 @@ class Scheduler(SchedulerInterface):
             if request.num_output_tokens - tokens < self.prefill_duty_tps * (now - since):
                 hold = True
         return hold
+
+    def _prefill_yield_cap(
+        self, request: Request, num_new_tokens: int, token_budget: int
+    ) -> int:
+        """Cap a running prefill chunk so `VLLM_PREFILL_YIELD_TOKENS` of the
+        step's budget stay for other prefills.
+
+        Running requests are scheduled before waiting ones, so a long cold
+        prefill takes nearly the whole budget every step, and a cached turn
+        whose uncached tail (suffix plus the recomputed last block) does not
+        fit the remainder waits for the entire cold prefill. Only chunks that
+        do not finish the prompt are capped, and never below one block, so the
+        total prefill per step stays the same while two prefills share it.
+        """
+        if request.num_computed_tokens >= request.num_prompt_tokens:
+            return num_new_tokens
+        cap = token_budget - self.prefill_yield_tokens
+        if cap < self.block_size or num_new_tokens <= cap:
+            return num_new_tokens
+        if request.num_computed_tokens + num_new_tokens >= request.num_prompt_tokens:
+            # The chunk would finish the prompt: let it.
+            return num_new_tokens
+        return cap
 
     def _read_prefill_duty_file(self) -> None:
         now = time.monotonic()
@@ -963,7 +999,22 @@ class Scheduler(SchedulerInterface):
             if hold is not None
             else throttle_prefills and not self.prefill_capacity_bound
         ) and any(not r.is_prefill_chunk for r in self.running)
-        defer_prefills = defer_prefills or self._prefill_duty_hold()
+        dp_defer_prefills = defer_prefills
+        duty_hold = self._prefill_duty_hold()
+        defer_prefills = defer_prefills or duty_hold
+        # While another prefill could not get budget last step, or two
+        # prefills are running, a long running prefill leaves
+        # prefill_yield_tokens for the others (_prefill_yield_cap).
+        prefill_yield = self.prefill_yield_tokens > 0 and (
+            self._prefill_budget_starved
+            or sum(
+                1
+                for r in self.running
+                if r.num_computed_tokens < r.num_prompt_tokens
+            )
+            >= 2
+        )
+        prefill_starved = False
 
         # `long_prefill_token_threshold` exists to stop a long prefill from
         # starving other requests of the token budget. When it is the only
@@ -1002,7 +1053,15 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
-            if defer_prefills and request.is_prefill_chunk:
+            if (
+                defer_prefills
+                and request.is_prefill_chunk
+                and (
+                    dp_defer_prefills
+                    or request.num_tokens - request.num_computed_tokens
+                    > self.prefill_hold_exempt_tokens
+                )
+            ):
                 # DP prefill balancing: defer this in-progress prefill chunk to a
                 # cadence-aligned step; decodes still run to fill this step.
                 req_index += 1
@@ -1024,6 +1083,10 @@ class Scheduler(SchedulerInterface):
             num_new_tokens = min(
                 num_new_tokens, token_budget, input_budget - draft_slots
             )
+            if prefill_yield:
+                num_new_tokens = self._prefill_yield_cap(
+                    request, num_new_tokens, token_budget
+                )
 
             # Make sure the input position does not exceed the max model len.
             # This is necessary when using spec decoding.
@@ -1036,9 +1099,16 @@ class Scheduler(SchedulerInterface):
 
             # Apply Mamba alignment before encoder caps.
             if self.need_mamba_block_aligned_split:
+                wanted = num_new_tokens
                 num_new_tokens = self._mamba_block_aligned_split(
                     request, num_new_tokens
                 )
+                if (
+                    num_new_tokens == 0
+                    and wanted > 0
+                    and request.num_computed_tokens < request.num_prompt_tokens
+                ):
+                    prefill_starved = True
 
             # Schedule encoder inputs.
             encoder_inputs_to_schedule = None
@@ -1596,13 +1666,22 @@ class Scheduler(SchedulerInterface):
                     # KVTransfer: loading remote KV, do not allocate for new work.
                     assert num_external_computed_tokens > 0
                     num_new_tokens = 0
-                elif (
-                    defer_prefills
-                    and effective_computed_tokens < request.num_tokens - 1
+                elif dp_defer_prefills and (
+                    effective_computed_tokens < request.num_tokens - 1
                 ):
                     # DP prefill balancing: defer this step's local prefill
                     # compute to a cadence-aligned step.
                     break
+                elif (
+                    duty_hold
+                    and effective_computed_tokens < request.num_tokens - 1
+                    and request.num_tokens - effective_computed_tokens
+                    > self.prefill_hold_exempt_tokens
+                ):
+                    if not self.skip_unfit_waiting:
+                        break
+                    skip_request(request_queue)
+                    continue
                 else:
                     request_token_budget = min(token_budget, input_budget - draft_slots)
                     if did_prefix_cache_lookup:
@@ -1667,7 +1746,14 @@ class Scheduler(SchedulerInterface):
                             num_external_computed_tokens,
                         )
                         if num_new_tokens == 0:
-                            break
+                            if not self.skip_unfit_waiting:
+                                break
+                            # The leftover budget reaches neither the prompt
+                            # end nor a block boundary. Requests behind it (a
+                            # cached turn's short tail) may still fit.
+                            prefill_starved = True
+                            skip_request(request_queue)
+                            continue
                         if (
                             pad_spec_decode
                             and num_new_tokens != 1 + self.num_spec_tokens
@@ -1965,6 +2051,9 @@ class Scheduler(SchedulerInterface):
                 self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
         if not defer_prefills:
             self.prefill_kv_stopped = stopped_on_kv
+        self._prefill_budget_starved = prefill_starved or (
+            token_budget <= 0 and len(self.waiting) > 0
+        )
 
         self.encoder_cache_manager.restore_unused_evictions(
             {

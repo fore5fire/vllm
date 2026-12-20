@@ -21,6 +21,9 @@ if TYPE_CHECKING:
     VLLM_PREFILL_DECODE_TARGET_TPS: float = 0.0
     VLLM_PREFILL_DECODE_MAX_STEPS: int = 32
     VLLM_PREFILL_DECODE_TARGET_FILE: str = ""
+    VLLM_PREFILL_HOLD_EXEMPT_TOKENS: int = 0
+    VLLM_SCHED_SKIP_UNFIT_WAITING: bool = False
+    VLLM_PREFILL_YIELD_TOKENS: int = 0
     VLLM_PP_DECODE_COHORT_BALANCE: bool = False
     VLLM_INDEXER_FAST_TOPK: bool = False
     VLLM_RINGBUFFER_WARNING_INTERVAL: int = 60
@@ -810,6 +813,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # A file holding "TARGET_TPS [MAX_STEPS]" that overrides both while it
     # exists, re-read every second: to compare settings on one server.
+    # With the prefill hold on, requests with at most this many uncached
+    # prompt tokens are not held (0: all are held).
+    "VLLM_PREFILL_HOLD_EXEMPT_TOKENS": lambda: int(
+        os.getenv("VLLM_PREFILL_HOLD_EXEMPT_TOKENS", "0")
+    ),
+    # Pass over a waiting request whose next chunk does not fit the step's
+    # leftover budget instead of stopping admission behind it.
+    "VLLM_SCHED_SKIP_UNFIT_WAITING": lambda: bool(
+        int(os.getenv("VLLM_SCHED_SKIP_UNFIT_WAITING", "0"))
+    ),
+    # Tokens of the step budget a long running prefill leaves for other
+    # prefills while one is starved for budget (0: off).
+    "VLLM_PREFILL_YIELD_TOKENS": lambda: int(
+        os.getenv("VLLM_PREFILL_YIELD_TOKENS", "0")
+    ),
     "VLLM_PREFILL_DECODE_TARGET_FILE": lambda: os.getenv(
         "VLLM_PREFILL_DECODE_TARGET_FILE", ""
     ),
