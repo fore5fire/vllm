@@ -571,10 +571,6 @@ class Scheduler(SchedulerInterface):
         # A waiting request whose chunk does not fit the step's leftover budget
         # is passed over instead of blocking the queue behind it.
         self.skip_unfit_waiting = envs.VLLM_SCHED_SKIP_UNFIT_WAITING
-        # Budget a long running prefill leaves for other prefills; see
-        # _prefill_yield_cap.
-        self.prefill_yield_tokens = envs.VLLM_PREFILL_YIELD_TOKENS
-        self._prefill_budget_starved = False
 
     def _prefill_duty_hold(self) -> bool:
         """Whether to hold prefill chunks this step so the decoding requests
@@ -610,29 +606,6 @@ class Scheduler(SchedulerInterface):
             if request.num_output_tokens - tokens < self.prefill_duty_tps * (now - since):
                 hold = True
         return hold
-
-    def _prefill_yield_cap(
-        self, request: Request, num_new_tokens: int, token_budget: int
-    ) -> int:
-        """Cap a running prefill chunk so `VLLM_PREFILL_YIELD_TOKENS` of the
-        step's budget stay for other prefills.
-
-        Running requests are scheduled before waiting ones, so a long cold
-        prefill takes nearly the whole budget every step, and a cached turn
-        whose uncached tail (suffix plus the recomputed last block) does not
-        fit the remainder waits for the entire cold prefill. Only chunks that
-        do not finish the prompt are capped, and never below one block, so the
-        total prefill per step stays the same while two prefills share it.
-        """
-        if request.num_computed_tokens >= request.num_prompt_tokens:
-            return num_new_tokens
-        cap = token_budget - self.prefill_yield_tokens
-        if cap < self.block_size or num_new_tokens <= cap:
-            return num_new_tokens
-        if request.num_computed_tokens + num_new_tokens >= request.num_prompt_tokens:
-            # The chunk would finish the prompt: let it.
-            return num_new_tokens
-        return cap
 
     def _read_prefill_duty_file(self) -> None:
         now = time.monotonic()
@@ -1002,19 +975,6 @@ class Scheduler(SchedulerInterface):
         dp_defer_prefills = defer_prefills
         duty_hold = self._prefill_duty_hold()
         defer_prefills = defer_prefills or duty_hold
-        # While another prefill could not get budget last step, or two
-        # prefills are running, a long running prefill leaves
-        # prefill_yield_tokens for the others (_prefill_yield_cap).
-        prefill_yield = self.prefill_yield_tokens > 0 and (
-            self._prefill_budget_starved
-            or sum(
-                1
-                for r in self.running
-                if r.num_computed_tokens < r.num_prompt_tokens
-            )
-            >= 2
-        )
-        prefill_starved = False
 
         # `long_prefill_token_threshold` exists to stop a long prefill from
         # starving other requests of the token budget. When it is the only
@@ -1083,10 +1043,6 @@ class Scheduler(SchedulerInterface):
             num_new_tokens = min(
                 num_new_tokens, token_budget, input_budget - draft_slots
             )
-            if prefill_yield:
-                num_new_tokens = self._prefill_yield_cap(
-                    request, num_new_tokens, token_budget
-                )
 
             # Make sure the input position does not exceed the max model len.
             # This is necessary when using spec decoding.
@@ -1099,16 +1055,9 @@ class Scheduler(SchedulerInterface):
 
             # Apply Mamba alignment before encoder caps.
             if self.need_mamba_block_aligned_split:
-                wanted = num_new_tokens
                 num_new_tokens = self._mamba_block_aligned_split(
                     request, num_new_tokens
                 )
-                if (
-                    num_new_tokens == 0
-                    and wanted > 0
-                    and request.num_computed_tokens < request.num_prompt_tokens
-                ):
-                    prefill_starved = True
 
             # Schedule encoder inputs.
             encoder_inputs_to_schedule = None
@@ -1751,7 +1700,6 @@ class Scheduler(SchedulerInterface):
                             # The leftover budget reaches neither the prompt
                             # end nor a block boundary. Requests behind it (a
                             # cached turn's short tail) may still fit.
-                            prefill_starved = True
                             skip_request(request_queue)
                             continue
                         if (
@@ -2051,9 +1999,6 @@ class Scheduler(SchedulerInterface):
                 self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
         if not defer_prefills:
             self.prefill_kv_stopped = stopped_on_kv
-        self._prefill_budget_starved = prefill_starved or (
-            token_budget <= 0 and len(self.waiting) > 0
-        )
 
         self.encoder_cache_manager.restore_unused_evictions(
             {
