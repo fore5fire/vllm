@@ -282,16 +282,17 @@ def _mostly_equal(got, want):
 
 @pytest.mark.parametrize("m", [1, 48, 300])
 def test_fused_norm_quant(m):
-    from vllm.model_executor.layers.layernorm import GemmaRMSNorm
     from vllm.model_executor.layers.quantization.utils.q4_zpf16_a8 import fused_quant
 
-    k = 6656
-    norm = GemmaRMSNorm(k, eps=1e-5).cuda().to(torch.bfloat16)
-    with torch.no_grad():
-        norm.weight.copy_(torch.randn(k, device="cuda") * 0.3)
+    k, eps = 6656, 1e-5
+    weight = (torch.randn(k, device="cuda") * 0.3).bfloat16()
     x = _activations(m, k, seed=m) * 3
-    want = dispatch.act_quant(norm.forward_native(x), GS)
-    got = fused_quant.quantize_rows(x, GS, norm.weight, norm.variance_epsilon)
+    # GemmaRMSNorm.forward_native (vllm.ir.ops.rms_norm with weight + 1).
+    xf = x.float()
+    normed = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
+    normed = (normed * (weight.float() + 1.0)).bfloat16()
+    want = dispatch.act_quant(normed, GS)
+    got = fused_quant.quantize_rows(x, GS, weight, eps)
     _mostly_equal(got, want)
 
 

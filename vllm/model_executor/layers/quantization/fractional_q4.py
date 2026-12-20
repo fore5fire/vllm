@@ -54,7 +54,11 @@ logger = init_logger(__name__)
 GROUP_SIZE = 256
 # Meta's eager BF16 reference math instead of the integer kernels, for
 # end-to-end accuracy comparisons.
-_REFERENCE = os.environ.get("VLLM_FRACTIONAL_Q4_REFERENCE", "0") == "1"
+# 1: BF16 weight and activation as in torchao_8da4w_reference.py; 2: FP32.
+_REFERENCE = int(os.environ.get("VLLM_FRACTIONAL_Q4_REFERENCE", "0"))
+# BF16 activations (no INT8 quantization), for measuring what the trained
+# INT8 activation recipe costs or gains.
+_A16 = os.environ.get("VLLM_FRACTIONAL_Q4_A16", "0") == "1"
 
 
 def _fractional_q4_quant(
@@ -114,7 +118,9 @@ def _fractional_q4_gemm(
     from vllm.model_executor.layers.quantization.utils.q4_zpf16_a8 import dispatch
 
     if _REFERENCE:
-        return dispatch.reference_gemm(codes, a_scale, qdata, scale, offset, gated)
+        return dispatch.reference_gemm(
+            codes, a_scale, qdata, scale, offset, gated, fp32=_REFERENCE == 2
+        )
     return dispatch.run_quantized(
         gated, codes, a_scale, group_sum, qdata, scale, offset
     )
@@ -199,6 +205,26 @@ class FractionalQ4Config(QuantizationConfig):
         return None
 
 
+_WARMED: set[tuple[int, int, bool]] = set()
+
+
+def _warmup_once(layer, qdata, scale, offset) -> None:
+    """Compile each weight shape's kernel variants at load time, not on a
+    request."""
+    from vllm.model_executor.layers.quantization.utils.q4_zpf16_a8 import dispatch
+
+    if _REFERENCE or _A16 or not qdata.is_cuda:
+        return
+    # The gate/up projection runs with the fused SwiGLU epilogue.
+    gated = getattr(layer, "prefix", "").endswith("gate_up_proj")
+    # lm_head sees one row per sequence, a prefill chunk only for prompt logprobs.
+    max_m = 512 if qdata.shape[0] > 65536 else 8192
+    key = (qdata.shape[0], qdata.shape[1], gated)
+    if key not in _WARMED:
+        _WARMED.add(key)
+        dispatch.warmup(qdata, scale, offset, gated, max_m)
+
+
 def _plain_params(layer, rows, cols, extra):
     """Packed codes, scale and offset for the vocab-parallel layers, which
     shard by row with their own weight loader."""
@@ -274,6 +300,7 @@ class FractionalQ4LinearMethod(LinearMethodBase):
         layer.register_parameter("q4_qdata", Parameter(qdata, requires_grad=False))
         layer.register_parameter("q4_scale", Parameter(scale, requires_grad=False))
         layer.register_parameter("q4_offset", Parameter(offset, requires_grad=False))
+        _warmup_once(layer, qdata, scale, offset)
         layer.q4_row_parallel = (
             isinstance(layer, RowParallelLinear)
             and getattr(layer, "tp_size", 1) > 1
@@ -291,6 +318,14 @@ class FractionalQ4LinearMethod(LinearMethodBase):
         """Per-token INT8 activation of ``layer``'s input [T, K], optionally
         produced in the same kernel: Gemma RMSNorm of ``x`` with
         ``norm_weight``, or ``sigmoid(gate) * x``."""
+        if _A16:
+            if norm_weight is not None:
+                xf = x.float()
+                xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
+                x = (xf * (norm_weight.float() + 1.0)).to(x.dtype)
+            if gate is not None:
+                x = torch.sigmoid(gate) * x
+            return (x,)
         amax = None
         if getattr(layer, "q4_row_parallel", False):
             from vllm.distributed import tensor_model_parallel_all_gather
@@ -305,6 +340,14 @@ class FractionalQ4LinearMethod(LinearMethodBase):
         qx: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
         gated: bool = False,
     ) -> torch.Tensor:
+        if len(qx) == 1:
+            from vllm.model_executor.layers.quantization.utils.q4_zpf16_a8 import (
+                dispatch,
+            )
+
+            return dispatch.dequant_linear_a16(
+                qx[0], layer.q4_qdata, layer.q4_scale, layer.q4_offset, gated
+            )
         return torch.ops.vllm.fractional_q4_gemm(
             *qx, layer.q4_qdata, layer.q4_scale, layer.q4_offset, gated
         )

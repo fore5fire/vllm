@@ -314,6 +314,37 @@ def run_quantized(
     return out
 
 
+def warmup(
+    qdata: torch.Tensor,
+    scale: torch.Tensor,
+    offset: torch.Tensor,
+    gated: bool,
+    max_m: int = 8192,
+) -> None:
+    """Compile every kernel variant a weight of this shape can launch.
+
+    Triton specializes integer arguments on divisibility by 16, so a launch
+    with a new M class (an odd prefill chunk, for instance) compiles on the
+    request path and stalls it for seconds. Runs each config of the table at
+    its largest M, below that M, and at the smallest M it serves."""
+    n, half_k = qdata.shape
+    k = half_k * 2
+    gs = k // scale.shape[1]
+    kind = "gate_up" if gated else "linear"
+    table = config_table(qdata.device.index)
+    rows = table.entries.get((kind, n, k)) or []
+    bounds = sorted(
+        {1, 2, 3, 16, 17, 64, 65, max_m - 1, max_m}
+        | {b for r in rows for b in (min(r[0], max_m), min(r[0], max_m) - 1)}
+    )
+    a = torch.zeros((max_m, k), device=qdata.device, dtype=torch.int8)
+    a_scale = torch.ones((max_m,), device=qdata.device, dtype=torch.float16)
+    gsum = torch.zeros((max_m, k // gs), device=qdata.device, dtype=torch.int32)
+    for m in bounds:
+        if m >= 1:
+            run_quantized(gated, a[:m], a_scale[:m], gsum[:m], qdata, scale, offset)
+
+
 def reference_gemm(
     codes: torch.Tensor,
     a_scale: torch.Tensor,
@@ -322,15 +353,22 @@ def reference_gemm(
     offset: torch.Tensor,
     gated: bool = False,
     rows_per_chunk: int = 8192,
+    fp32: bool = False,
 ) -> torch.Tensor:
-    """Meta's eager reference (torchao_8da4w_reference.py) on the kernel
+    """With ``fp32``, the same product without any BF16 rounding of the
+    weight or activation (FP32 GEMM, no TF32): the exact math the integer
+    kernels compute, up to FP32 accumulation. Otherwise Meta's eager reference (torchao_8da4w_reference.py) on the kernel
     layout: the activation dequantized and rounded to BF16, the weight
     dequantized to BF16, a BF16 linear; ``gated`` then applies
     ``F.silu(gate) * up`` in BF16."""
     n, half_k = qdata.shape
     k = half_k * 2
     gs = k // scale.shape[1]
-    xq = (codes.float() * a_scale.float()[:, None]).bfloat16()
+    xq = codes.float() * a_scale.float()[:, None]
+    if not fp32:
+        xq = xq.bfloat16()
+    tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
     outs = []
     for i in range(0, n, rows_per_chunk):
         p = qdata[i : i + rows_per_chunk]
@@ -340,7 +378,39 @@ def reference_gemm(
         w = (codes_w + offset[i : i + r].float()[..., None]) * scale[i : i + r].float()[
             ..., None
         ]
-        outs.append(torch.nn.functional.linear(xq, w.reshape(r, k).bfloat16()))
+        w = w.reshape(r, k)
+        outs.append(torch.nn.functional.linear(xq, w if fp32 else w.bfloat16()))
+    torch.backends.cuda.matmul.allow_tf32 = tf32
+    y = torch.cat(outs, dim=-1).bfloat16()
+    if gated:
+        gate, up = y.chunk(2, dim=-1)
+        y = torch.nn.functional.silu(gate) * up
+    return y
+
+
+def dequant_linear_a16(
+    x: torch.Tensor,
+    qdata: torch.Tensor,
+    scale: torch.Tensor,
+    offset: torch.Tensor,
+    gated: bool = False,
+    rows_per_chunk: int = 8192,
+) -> torch.Tensor:
+    """W4A16: BF16 ``x`` times the weight dequantized to BF16 (Meta's A16
+    serving mode), for comparing against the INT8-activation recipe."""
+    n, half_k = qdata.shape
+    k = half_k * 2
+    gs = k // scale.shape[1]
+    outs = []
+    for i in range(0, n, rows_per_chunk):
+        p = qdata[i : i + rows_per_chunk]
+        r = p.shape[0]
+        blocks = p.reshape(r, -1, 128)
+        codes_w = torch.cat((blocks & 15, blocks >> 4), -1).reshape(r, -1, gs).float()
+        w = (codes_w + offset[i : i + r].float()[..., None]) * scale[i : i + r].float()[
+            ..., None
+        ]
+        outs.append(torch.nn.functional.linear(x, w.reshape(r, k).bfloat16()))
     y = torch.cat(outs, dim=-1)
     if gated:
         gate, up = y.chunk(2, dim=-1)

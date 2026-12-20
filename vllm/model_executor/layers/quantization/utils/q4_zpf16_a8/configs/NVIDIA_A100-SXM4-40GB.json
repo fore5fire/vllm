@@ -1200,6 +1200,206 @@
      "stages": 3
     }
    ]
+  ],
+  "linear:4352:6656": [
+   [
+    1,
+    {
+     "kernel": "gemv",
+     "BN": 8,
+     "BK": 1024,
+     "warps": 4,
+     "stages": 2,
+     "split_k": 1
+    }
+   ],
+   [
+    2,
+    {
+     "kernel": "gemv",
+     "BN": 16,
+     "BK": 1024,
+     "warps": 8,
+     "stages": 2,
+     "split_k": 1
+    }
+   ],
+   [
+    4,
+    {
+     "kernel": "mma",
+     "BLOCK_M": 16,
+     "BLOCK_N": 64,
+     "warps": 4,
+     "stages": 2,
+     "split_k": 8
+    }
+   ],
+   [
+    8,
+    {
+     "kernel": "mma",
+     "BLOCK_M": 16,
+     "BLOCK_N": 64,
+     "warps": 4,
+     "stages": 3,
+     "split_k": 4
+    }
+   ],
+   [
+    16,
+    {
+     "kernel": "mma",
+     "BLOCK_M": 16,
+     "BLOCK_N": 64,
+     "warps": 4,
+     "stages": 3,
+     "split_k": 4
+    }
+   ],
+   [
+    24,
+    {
+     "kernel": "mma",
+     "BLOCK_M": 32,
+     "BLOCK_N": 64,
+     "warps": 4,
+     "stages": 3,
+     "split_k": 4
+    }
+   ],
+   [
+    32,
+    {
+     "kernel": "mma",
+     "BLOCK_M": 32,
+     "BLOCK_N": 64,
+     "warps": 4,
+     "stages": 3,
+     "split_k": 4
+    }
+   ],
+   [
+    40,
+    {
+     "kernel": "mma",
+     "BLOCK_M": 16,
+     "BLOCK_N": 64,
+     "warps": 4,
+     "stages": 3,
+     "split_k": 1
+    }
+   ],
+   [
+    48,
+    {
+     "kernel": "mma",
+     "BLOCK_M": 16,
+     "BLOCK_N": 64,
+     "warps": 4,
+     "stages": 3,
+     "split_k": 1
+    }
+   ],
+   [
+    56,
+    {
+     "kernel": "mma",
+     "BLOCK_M": 32,
+     "BLOCK_N": 128,
+     "warps": 4,
+     "stages": 2,
+     "split_k": 4
+    }
+   ],
+   [
+    64,
+    {
+     "kernel": "mma",
+     "BLOCK_M": 32,
+     "BLOCK_N": 128,
+     "warps": 4,
+     "stages": 2,
+     "split_k": 4
+    }
+   ],
+   [
+    128,
+    {
+     "kernel": "prefill",
+     "BLOCK_M": 32,
+     "BLOCK_N": 128,
+     "BLOCK_K": 128,
+     "warps": 4,
+     "stages": 3
+    }
+   ],
+   [
+    256,
+    {
+     "kernel": "prefill",
+     "BLOCK_M": 32,
+     "BLOCK_N": 128,
+     "BLOCK_K": 128,
+     "warps": 4,
+     "stages": 3
+    }
+   ],
+   [
+    512,
+    {
+     "kernel": "prefill",
+     "BLOCK_M": 64,
+     "BLOCK_N": 128,
+     "BLOCK_K": 128,
+     "warps": 4,
+     "stages": 2
+    }
+   ],
+   [
+    1024,
+    {
+     "kernel": "prefill",
+     "BLOCK_M": 64,
+     "BLOCK_N": 128,
+     "BLOCK_K": 128,
+     "warps": 4,
+     "stages": 2
+    }
+   ],
+   [
+    2048,
+    {
+     "kernel": "prefill",
+     "BLOCK_M": 64,
+     "BLOCK_N": 128,
+     "BLOCK_K": 128,
+     "warps": 4,
+     "stages": 2
+    }
+   ],
+   [
+    4096,
+    {
+     "kernel": "prefill",
+     "BLOCK_M": 64,
+     "BLOCK_N": 128,
+     "BLOCK_K": 128,
+     "warps": 4,
+     "stages": 2
+    }
+   ],
+   [
+    1073741824,
+    {
+     "kernel": "prefill",
+     "BLOCK_M": 64,
+     "BLOCK_N": 128,
+     "BLOCK_K": 128,
+     "warps": 4,
+     "stages": 2
+    }
+   ]
   ]
  },
  "timings": {
@@ -1711,6 +1911,91 @@
    "8192": {
     "prefill": 37402.62,
     "default": 37698.56
+   }
+  },
+  "linear:4352:6656": {
+   "1": {
+    "gemv": 15.91,
+    "mma": 17.68,
+    "default": 16.38
+   },
+   "2": {
+    "gemv": 17.48,
+    "mma": 17.68,
+    "default": 20.96
+   },
+   "4": {
+    "mma": 16.25,
+    "gemv": 21.57,
+    "default": 17.13
+   },
+   "8": {
+    "mma": 16.38,
+    "gemv": 32.29,
+    "default": 17.41
+   },
+   "16": {
+    "mma": 16.38,
+    "prefill": 30.65,
+    "default": 18.09
+   },
+   "24": {
+    "mma": 18.71,
+    "prefill": 30.72,
+    "default": 20.0
+   },
+   "32": {
+    "mma": 18.84,
+    "prefill": 30.92,
+    "default": 19.87
+   },
+   "40": {
+    "mma": 22.32,
+    "prefill": 30.58,
+    "default": 25.8
+   },
+   "48": {
+    "mma": 22.8,
+    "prefill": 30.79,
+    "default": 26.35
+   },
+   "56": {
+    "mma": 24.23,
+    "prefill": 30.65,
+    "default": 26.83
+   },
+   "64": {
+    "mma": 24.17,
+    "prefill": 30.65,
+    "default": 27.37
+   },
+   "128": {
+    "prefill": 44.24,
+    "default": 44.99
+   },
+   "256": {
+    "prefill": 60.01,
+    "default": 72.36
+   },
+   "512": {
+    "prefill": 111.07,
+    "default": 115.71
+   },
+   "1024": {
+    "prefill": 206.37,
+    "default": 222.14
+   },
+   "2048": {
+    "prefill": 400.59,
+    "default": 422.3
+   },
+   "4096": {
+    "prefill": 772.23,
+    "default": 824.52
+   },
+   "8192": {
+    "prefill": 1540.1,
+    "default": 1614.78
    }
   }
  }
