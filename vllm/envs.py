@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     VLLM_PREFILL_DECODE_MAX_STEPS: int = 32
     VLLM_PREFILL_DECODE_TARGET_FILE: str = ""
     VLLM_PP_DECODE_COHORT_BALANCE: bool = False
+    VLLM_INDEXER_FAST_TOPK: bool = False
     VLLM_RINGBUFFER_WARNING_INTERVAL: int = 60
     VLLM_NCCL_SO_PATH: str | None = None
     LD_LIBRARY_PATH: str | None = None
@@ -818,6 +819,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # times produced.
     "VLLM_PP_DECODE_COHORT_BALANCE": lambda: bool(
         int(os.getenv("VLLM_PP_DECODE_COHORT_BALANCE", "0"))
+    ),
+    # Sparse indexer decode top-k on FP32 logits through the sampled-cutoff
+    # Triton kernels (indexer_fast_topk): the same index sets as the CUDA
+    # kernels, reading each logits row once.
+    "VLLM_INDEXER_FAST_TOPK": lambda: bool(
+        int(os.getenv("VLLM_INDEXER_FAST_TOPK", "0"))
     ),
     # Interval in seconds to log a warning message when the ring buffer is full
     "VLLM_RINGBUFFER_WARNING_INTERVAL": lambda: int(

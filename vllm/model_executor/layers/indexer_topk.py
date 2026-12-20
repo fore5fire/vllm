@@ -11,6 +11,10 @@ import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.logger import init_logger
+from vllm.model_executor.layers.indexer_fast_topk import (
+    fast_topk,
+    fast_topk_workspace_shapes,
+)
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer, has_flashinfer_topk_varlen_gvr2
 from vllm.v1.worker.workspace import current_workspace_manager
@@ -28,6 +32,12 @@ GVR2_PREFILL_MIN_ROWS = 1024
 # back to persistent_topk past it; explicit ``cooperative`` requests are
 # validated against the same bound.
 AUTO_COOPERATIVE_MAX_ROWS = 64
+
+# VLLM_INDEXER_FAST_TOPK covers the batches persistent_topk serves with its
+# multi-CTA radix kernel (at most 32 rows), which on long rows reads the logits
+# at ~0.1 TB/s; larger batches go to FilteredTopK / sampled_topk, which beat
+# the Triton kernels there.
+FAST_TOPK_MAX_ROWS = 32
 
 # ---------------------------------------------------------------------------
 # DeepSelect (vllm._deepselect_C)
@@ -203,6 +213,7 @@ class SparseIndexerTopk(torch.nn.Module):
             and not current_platform.is_device_capability_family(120)
         )
         self._is_rocm = current_platform.is_rocm()
+        self._fast_topk = self._is_cuda and envs.VLLM_INDEXER_FAST_TOPK
         self._aiter_enabled = False
         self._aiter_capable = False
         if self._is_rocm:
@@ -538,6 +549,28 @@ class SparseIndexerTopk(torch.nn.Module):
         """Run the resolved decode top-k implementation, writing into
         topk_indices (int32, -1 fill for rows shorter than topk_tokens).
         """
+        if (
+            self._fast_topk
+            and self._backend in ("auto", "persistent")
+            and logits.dtype == torch.float32
+            and logits.stride(1) == 1
+            and topk_indices.stride(1) == 1
+            and topk_tokens in (512, 1024, 2048)
+            and logits.shape[0] <= FAST_TOPK_MAX_ROWS
+        ):
+            logger.info_once("Sparse indexer decode top-k backend: fast_topk")
+            num_rows = logits.shape[0]
+            workspace = current_workspace_manager().get_simultaneous(
+                *fast_topk_workspace_shapes(num_rows)
+            )
+            fast_topk(
+                logits,
+                self._row_ends(seq_lens, next_n, num_rows).contiguous(),
+                topk_indices,
+                topk_tokens,
+                workspace,
+            )
+            return
         backend = self.resolve_backend(logits, topk_tokens, logits.shape[0])
         logger.info_once("Sparse indexer decode top-k backend: %s", backend)
         if backend == "deep_select":
