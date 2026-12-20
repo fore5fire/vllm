@@ -907,6 +907,8 @@ class KpoolTailMetadataBuilder(AttentionMetadataBuilder):
 
 def get_max_prefill_buffer_size(vllm_config: VllmConfig):
     max_model_len = vllm_config.model_config.max_model_len
+    if envs.VLLM_SPARSE_PREFILL_WORKSPACE_MODEL_LENS > 0:
+        return max_model_len * envs.VLLM_SPARSE_PREFILL_WORKSPACE_MODEL_LENS
     factor = vllm_config.attention_config.sparse_mla_prefill_workspace_factor
     assert factor is not None
     # Each entry is 128 fp8 bytes and 4 scale bytes for a total of 132 bytes.

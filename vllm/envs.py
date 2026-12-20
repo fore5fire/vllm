@@ -77,6 +77,7 @@ if TYPE_CHECKING:
     VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: int = 512
     VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB: int = 2048
     VLLM_SPARSE_INDEXER_MAX_DECODE_ROWS: int = 0
+    VLLM_SPARSE_PREFILL_WORKSPACE_MODEL_LENS: int = 0
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
     VLLM_XPU_PP_MICROBATCH: bool = True
     VLLM_DISTRIBUTED_USE_SPLIT_GROUP: bool = False
@@ -1233,6 +1234,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the memory profile reserves that many (0: max_num_seqs * (1 + drafts)).
     # With PP decode cohort balancing a step holds at most
     # ceil(max_num_seqs / pp_size) decodes.
+    # Sparse-attention prefill workspaces (indexer key gather, ML5 bf16 KV
+    # rows) hold this many max_model_len contexts; a step whose prefill
+    # contexts add up to more runs in more chunks. 0 keeps the sizing from
+    # sparse_mla_prefill_workspace_factor and the DeepSeek latent ratio.
+    "VLLM_SPARSE_PREFILL_WORKSPACE_MODEL_LENS": lambda: int(
+        os.getenv("VLLM_SPARSE_PREFILL_WORKSPACE_MODEL_LENS", "0")
+    ),
     "VLLM_SPARSE_INDEXER_MAX_DECODE_ROWS": lambda: int(
         os.getenv("VLLM_SPARSE_INDEXER_MAX_DECODE_ROWS", "0")
     ),

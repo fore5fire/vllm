@@ -34,6 +34,7 @@ import torch
 from torch import nn
 from transformers import PreTrainedConfig
 
+import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
@@ -128,6 +129,11 @@ def num_fp8_prefills(
 
 def _prefill_workspace_rows(vllm_config: VllmConfig) -> int:
     """Rows of the bf16 prefill workspace, sized as sparse MLA's."""
+    if envs.VLLM_SPARSE_PREFILL_WORKSPACE_MODEL_LENS > 0:
+        return (
+            vllm_config.model_config.max_model_len
+            * envs.VLLM_SPARSE_PREFILL_WORKSPACE_MODEL_LENS
+        )
     factor = vllm_config.attention_config.sparse_mla_prefill_workspace_factor
     assert factor is not None
     return vllm_config.model_config.max_model_len * factor

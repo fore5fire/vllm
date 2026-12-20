@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PreTrainedConfig
 
+import vllm.envs as envs
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
@@ -71,6 +72,10 @@ def _max_prefill_buffer_size(
     (`cache_head_dim` elements of `cache_dtype`).
     """
     max_model_len = vllm_config.model_config.max_model_len
+    if envs.VLLM_SPARSE_PREFILL_WORKSPACE_MODEL_LENS > 0:
+        # Must equal the indexer builder's chunk bound
+        # (get_max_prefill_buffer_size), which reads the same setting.
+        return max_model_len * envs.VLLM_SPARSE_PREFILL_WORKSPACE_MODEL_LENS
     factor = vllm_config.attention_config.sparse_mla_prefill_workspace_factor
     assert factor is not None, "sparse_mla_prefill_workspace_factor must be set"
     hf_text_config = vllm_config.model_config.hf_text_config
