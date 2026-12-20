@@ -33,6 +33,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
+import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.multimodal.encoder_budget import MultiModalBudget
@@ -559,6 +560,89 @@ class Scheduler(SchedulerInterface):
         # Requests with an async KV load in progress or blocks held for a send.
         # Workers poll for finished transfers while it is non-empty.
         self._kv_transfer_req_ids: set[str] = set()
+        # Decode rate kept up beside prefills (_prefill_duty_hold).
+        self.prefill_duty_tps = envs.VLLM_PREFILL_DECODE_TARGET_TPS
+        self.prefill_duty_max_steps = envs.VLLM_PREFILL_DECODE_MAX_STEPS
+        self._duty_file = envs.VLLM_PREFILL_DECODE_TARGET_FILE
+        self._duty_defaults = (self.prefill_duty_tps, self.prefill_duty_max_steps)
+        self._duty_file_read = 0.0
+        # Time the last prefill chunk was scheduled, decode-only steps since,
+        # and per decoding request (since when, output tokens then).
+        self._duty_since: float | None = None
+        self._duty_steps = 0
+        self._duty_base: dict[str, tuple[float, int]] = {}
+
+    def _prefill_duty_hold(self) -> bool:
+        """Whether to hold prefill chunks this step so the decoding requests
+        keep `VLLM_PREFILL_DECODE_TARGET_TPS`.
+
+        A prefill step of max_num_batched_tokens takes tens of decode steps'
+        time, so alternating one prefill step with one decode step leaves the
+        decodes a few tokens per second. Here prefill chunks wait until every
+        decoding request has averaged the target rate since the last chunk was
+        scheduled; that window includes the prefill step itself, so over a
+        cycle the decodes get the target and the prefill the rest of the
+        time. Bounded by VLLM_PREFILL_DECODE_MAX_STEPS decode-only steps.
+        """
+        if (
+            not self.prefill_duty_tps
+            or self._duty_since is None
+            or self._duty_steps >= self.prefill_duty_max_steps
+        ):
+            return False
+        now = time.monotonic()
+        hold = False
+        for request in self.running:
+            if request.is_prefill_chunk:
+                continue
+            base = self._duty_base.get(request.request_id)
+            if base is None:
+                # Started decoding since: measured from now on.
+                self._duty_base[request.request_id] = (now, request.num_output_tokens)
+                continue
+            since, tokens = base
+            if request.num_output_tokens - tokens < self.prefill_duty_tps * (now - since):
+                hold = True
+        return hold
+
+    def _read_prefill_duty_file(self) -> None:
+        now = time.monotonic()
+        if now - self._duty_file_read < 1.0:
+            return
+        self._duty_file_read = now
+        try:
+            with open(self._duty_file) as f:
+                fields = f.read().split()
+            tps = float(fields[0])
+            steps = int(fields[1]) if len(fields) > 1 else self._duty_defaults[1]
+        except (OSError, ValueError, IndexError):
+            tps, steps = self._duty_defaults
+        self.prefill_duty_tps, self.prefill_duty_max_steps = tps, steps
+
+    def _note_prefill_duty(
+        self,
+        num_scheduled_tokens: dict[str, int],
+        scheduled_spec_decode_tokens: dict[str, list[int]],
+    ) -> None:
+        """Start a new window when this step schedules prefill tokens (more
+        than a decode step's 1 + drafts for some request)."""
+        prefill = any(
+            n > 1 + len(scheduled_spec_decode_tokens.get(req_id, ()))
+            for req_id, n in num_scheduled_tokens.items()
+        )
+        if not prefill:
+            # Empty steps count too: a decode that cannot be scheduled must
+            # not hold prefills forever.
+            self._duty_steps += 1
+            return
+        now = time.monotonic()
+        self._duty_since = now
+        self._duty_steps = 0
+        self._duty_base = {
+            r.request_id: (now, r.num_output_tokens)
+            for r in self.running
+            if not r.is_prefill_chunk
+        }
 
     def _drafts_unused(
         self, request: Request, num_computed_tokens: int, num_new_tokens: int
@@ -870,6 +954,7 @@ class Scheduler(SchedulerInterface):
             if hold is not None
             else throttle_prefills and not self.prefill_capacity_bound
         ) and any(not r.is_prefill_chunk for r in self.running)
+        defer_prefills = defer_prefills or self._prefill_duty_hold()
 
         # `long_prefill_token_threshold` exists to stop a long prefill from
         # starving other requests of the token budget. When it is the only
@@ -1876,6 +1961,11 @@ class Scheduler(SchedulerInterface):
                 )
             }
         )
+
+        if self._duty_file:
+            self._read_prefill_duty_file()
+        if self.prefill_duty_tps:
+            self._note_prefill_duty(num_scheduled_tokens, scheduled_spec_decode_tokens)
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
