@@ -726,6 +726,38 @@ class Platform:
         return backends
 
     @classmethod
+    def _find_primary_kv_backend(
+        cls,
+        vllm_config: "VllmConfig",
+        backend_classes: "list[type[AttentionBackend]]",
+    ) -> "type[AttentionBackend]":
+        """Backend of the target layers that keep the configured KV cache dtype.
+
+        The shared page is a multiple of the quantized primary page, and only
+        the backend running the quantized layers knows how it packs them. The
+        first layer can be a higher-precision skip layer on another backend
+        (e.g. a BF16 sliding-window layer on Triton ahead of NVFP4 full
+        attention on FlashInfer), whose view of the quantized page is wrong.
+        """
+        from vllm.config.vllm import get_layers_from_vllm_config
+        from vllm.model_executor.layers.attention_layer_base import (
+            AttentionLayerBase,
+        )
+
+        primary_dtype = vllm_config.cache_config.cache_dtype
+        attn_layers = get_layers_from_vllm_config(
+            vllm_config,
+            AttentionLayerBase,  # type: ignore[type-abstract]
+        )
+        for layer in attn_layers.values():
+            backend = layer.get_attn_backend()
+            if backend.is_ssm() or getattr(layer, "is_draft_layer", False):
+                continue
+            if getattr(layer, "kv_cache_dtype", None) == primary_dtype:
+                return backend
+        return backend_classes[0]
+
+    @classmethod
     def _preferred_block_size_for_backends(
         cls,
         backend_classes: "list[type[AttentionBackend]]",
@@ -840,7 +872,9 @@ class Platform:
             cache_config.kv_cache_dtype_skip_layers
             or cache_config.sliding_window_cache_dtype is not None
         ):
-            cls._align_heterogeneous_kv_block_size(vllm_config, backend_classes[0])
+            cls._align_heterogeneous_kv_block_size(
+                vllm_config, cls._find_primary_kv_backend(vllm_config, backend_classes)
+            )
         cls._check_aligned_block_size(vllm_config, backend_classes, pre_block_size)
 
     @classmethod

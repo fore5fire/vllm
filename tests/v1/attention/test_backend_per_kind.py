@@ -472,3 +472,81 @@ def test_hisparse_device_buffer_covers_speculative_window():
     )
     with pytest.raises(ValueError, match="expected at least 512"):
         ResolvedHiSparseConfig.from_vllm_config(vllm_config, model_top_k=128)
+
+
+def test_nvfp4_shared_page_sized_by_quantized_layers_backend(monkeypatch):
+    """NVFP4 full attention on FlashInfer behind BF16 sliding-window layers on
+    Triton (layer 0 sliding): the shared page is FlashInfer's 144 B/token NVFP4
+    page, not Triton's 256 B/token reading of it, and the sliding-window and
+    draft pages fit inside it."""
+    pytest.importorskip("flashinfer")
+    import vllm.config.vllm as config_vllm
+    from vllm.platforms.interface import Platform
+    from vllm.v1.attention.backends.flashinfer import FlashInferBackend
+
+    fi = SimpleNamespace(
+        is_mla=lambda: False,
+        is_ssm=lambda: False,
+        customize_spec=FlashInferBackend.customize_spec,
+        get_supported_kernel_block_sizes=lambda kv_cache_spec=None: [16, 32, 64],
+    )
+    triton = SimpleNamespace(
+        is_mla=lambda: False,
+        is_ssm=lambda: False,
+        customize_spec=TritonAttentionBackend.customize_spec,
+        get_supported_kernel_block_sizes=lambda kv_cache_spec=None: [MultipleOf(16)],
+        get_supported_kernel_block_sizes_for_layers=lambda *_: [MultipleOf(16)],
+    )
+
+    def layer(name, backend, dtype, sliding_window, draft=False, heads=1):
+        return SimpleNamespace(
+            attn_type=AttentionType.DECODER,
+            kv_cache_dtype=dtype,
+            kv_cache_torch_dtype=torch.uint8 if dtype == "nvfp4" else torch.bfloat16,
+            sliding_window=sliding_window,
+            attn_backend=backend,
+            get_attn_backend=lambda: backend,
+            num_kv_heads=heads,
+            head_size=128,
+            head_size_v=128,
+            layer_name=name,
+            is_draft_layer=draft,
+        )
+
+    layers = {
+        "layers.0": layer("layers.0", triton, "auto", 1024),
+        "layers.3": layer("layers.3", fi, "nvfp4", None),
+        "draft.0": layer("draft.0", triton, "auto", 2048, draft=True, heads=4),
+    }
+    monkeypatch.setattr(config_vllm, "get_layers_from_vllm_config", lambda *_: layers)
+    cache_config = CacheConfig(cache_dtype="nvfp4", block_size=256)
+    cache_config.kv_cache_dtype_skip_layers = ["sliding_window"]
+    vllm_config = SimpleNamespace(
+        cache_config=cache_config,
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            get_num_kv_heads=lambda parallel_config: 1,
+            get_head_size=lambda: 128,
+        ),
+        parallel_config=None,
+        speculative_config=None,
+        num_speculative_tokens=0,
+    )
+    backend = Platform._find_primary_kv_backend(vllm_config, [triton, fi])
+    assert backend is fi
+    Platform._align_heterogeneous_kv_block_size(vllm_config, backend)
+    assert cache_config.block_size == 256
+    assert cache_config.skip_page_size_padded == 256 * 144
+
+    sw = Attention.get_kv_cache_config(layers["layers.0"], vllm_config).spec
+    assert sw.block_size == 64 and sw.page_size_bytes == 256 * 144
+    full = FlashInferBackend.customize_spec(
+        AttentionSpec(
+            block_size=256,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.uint8,
+            kv_quant_mode=get_kv_quant_mode("nvfp4"),
+        )
+    )
+    assert full.page_size_bytes == 256 * 144
