@@ -1422,6 +1422,12 @@ class MuseGlimmerMLP(nn.Module):
         self.act_fn = SiluAndMul()
 
     def forward(self, x: torch.Tensor | tuple[torch.Tensor, ...]) -> torch.Tensor:
+        if isinstance(x, tuple) and x[0] == "nvfp4_a8":
+            from vllm.model_executor.kernels.linear.nvfp4 import int8act
+
+            x = int8act.apply_quantized(self.gate_up_proj, x[1:], gated=True)
+            x, _ = self.down_proj(x)
+            return x
         if isinstance(x, tuple):
             # Already INT8 (quantized in the pre-feedforward norm).
             x = self.gate_up_proj.quant_method.apply_quantized(
@@ -1653,6 +1659,14 @@ class MuseGlimmerDecoderLayer(nn.Module):
         if self.self_attn.int8_fused:
             hidden_states = self._norm_quant(
                 self.pre_feedforward_layernorm, self.mlp.gate_up_proj, hidden_states
+            )
+        elif getattr(self.mlp.gate_up_proj, "nvfp4_a8", False):
+            from vllm.model_executor.kernels.linear.nvfp4 import int8act
+
+            norm = self.pre_feedforward_layernorm
+            hidden_states = (
+                "nvfp4_a8",
+                *int8act.quantize(hidden_states, norm.weight, norm.variance_epsilon),
             )
         else:
             hidden_states = self.pre_feedforward_layernorm(hidden_states)

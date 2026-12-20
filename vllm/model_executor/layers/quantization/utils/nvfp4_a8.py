@@ -20,6 +20,10 @@ low nibble of byte j; weight_scale float8_e4m3fn [N, K/16]; weight_scale_2
 float32 per tensor (per output row here, so merged projections keep theirs).
 """
 
+import functools
+import json
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -256,3 +260,25 @@ def reference(a, a_scale, weight, block_scale, row_scale, gated=False):
         act = torch.nn.functional.silu(gate.bfloat16().float()).bfloat16()
         y = act.double() * up.bfloat16().double()
     return y
+
+
+@functools.cache
+def _table(device_index: int) -> dict:
+    path = os.environ.get("NVFP4_A8_CONFIG")
+    if not path:
+        name = torch.cuda.get_device_name(device_index).replace(" ", "_")
+        path = os.path.join(os.path.dirname(__file__), "nvfp4_a8_configs", f"{name}.json")
+    if not os.path.isfile(path):
+        return {}
+    with open(path) as f:
+        entries = json.load(f).get("entries", {})
+    return {k: sorted((int(r[0]), r[1]) for r in v) for k, v in entries.items()}
+
+
+def lookup(kind: str, m: int, n: int, k: int, device) -> dict:
+    """The tuned config of the first table entry with max M >= m, else the
+    default."""
+    for max_m, config in _table(device.index).get(f"{kind}:{n}:{k}", []):
+        if m <= max_m:
+            return config
+    return default_config(m, n, k)

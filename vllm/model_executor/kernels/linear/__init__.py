@@ -9,6 +9,8 @@ subpackages; add new kernels and selectors here too.
 from collections.abc import Callable
 from typing import Any, TypeVar
 
+import os
+
 import torch
 
 import vllm.envs as envs
@@ -1383,6 +1385,12 @@ def init_nvfp4_linear_kernel(
     # TODO: migrate to oracle base method.
     if LinearKernelOracle.maybe_skip_for_requantization_source():
         return FakeNvFp4LinearKernel()
+    if os.environ.get("VLLM_NVFP4_A8"):
+        from .nvfp4.int8act import Int8ActNvFp4LinearKernel
+
+        return Int8ActNvFp4LinearKernel(
+            NvFp4LinearLayerConfig(act_dtype=act_dtype)
+        )
 
     config = NvFp4LinearLayerConfig(act_dtype=act_dtype)
     a16_kernels = (
