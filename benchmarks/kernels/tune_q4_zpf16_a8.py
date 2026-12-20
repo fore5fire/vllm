@@ -30,6 +30,7 @@ GS = 256
 # Muse Glimmer 1.5 per-rank shapes at TP=2: (kind, N, K).
 SHAPES = {
     "glimmer-tp2": [
+        ("linear", 4352, 6656),  # qkvg_proj (q, k, v and output gate merged)
         ("linear", 2304, 6656),  # qkv_proj
         ("linear", 2048, 6656),  # output_gate_proj
         ("linear", 6656, 2048),  # o_proj

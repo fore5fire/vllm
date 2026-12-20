@@ -57,39 +57,90 @@ GROUP_SIZE = 256
 _REFERENCE = os.environ.get("VLLM_FRACTIONAL_Q4_REFERENCE", "0") == "1"
 
 
-def _fractional_q4_linear(
+def _fractional_q4_quant(
     x: torch.Tensor,
+    norm_weight: torch.Tensor | None,
+    eps: float,
+    gate: torch.Tensor | None,
+    amax: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    from vllm.model_executor.layers.quantization.utils.q4_zpf16_a8 import (
+        dispatch,
+        fused_quant,
+    )
+
+    if x.shape[1] > fused_quant.MAX_ROW:
+        assert norm_weight is None and gate is None
+        return dispatch.act_quant(x, GROUP_SIZE, amax)
+    return fused_quant.quantize_rows(x, GROUP_SIZE, norm_weight, eps, gate, amax)
+
+
+def _fractional_q4_quant_fake(
+    x: torch.Tensor,
+    norm_weight: torch.Tensor | None,
+    eps: float,
+    gate: torch.Tensor | None,
+    amax: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    m, k = x.shape
+    return (
+        x.new_empty((m, k), dtype=torch.int8),
+        x.new_empty((m,), dtype=torch.float16),
+        x.new_empty((m, k // GROUP_SIZE), dtype=torch.int32),
+    )
+
+
+def _fractional_q4_amax(x: torch.Tensor, gate: torch.Tensor | None) -> torch.Tensor:
+    from vllm.model_executor.layers.quantization.utils.q4_zpf16_a8 import fused_quant
+
+    return fused_quant.rows_amax(x, gate)
+
+
+def _fractional_q4_amax_fake(
+    x: torch.Tensor, gate: torch.Tensor | None
+) -> torch.Tensor:
+    return x.new_empty((x.shape[0],), dtype=torch.float32)
+
+
+def _fractional_q4_gemm(
+    codes: torch.Tensor,
+    a_scale: torch.Tensor,
+    group_sum: torch.Tensor,
     qdata: torch.Tensor,
     scale: torch.Tensor,
     offset: torch.Tensor,
-    amax: torch.Tensor | None,
     gated: bool,
 ) -> torch.Tensor:
     from vllm.model_executor.layers.quantization.utils.q4_zpf16_a8 import dispatch
 
     if _REFERENCE:
-        return dispatch.reference_linear(x, qdata, scale, offset, amax, gated)
-    return dispatch.q4_zpf16_a8_linear(x, qdata, scale, offset, amax, gated)
+        return dispatch.reference_gemm(codes, a_scale, qdata, scale, offset, gated)
+    return dispatch.run_quantized(
+        gated, codes, a_scale, group_sum, qdata, scale, offset
+    )
 
 
-def _fractional_q4_linear_fake(
-    x: torch.Tensor,
+def _fractional_q4_gemm_fake(
+    codes: torch.Tensor,
+    a_scale: torch.Tensor,
+    group_sum: torch.Tensor,
     qdata: torch.Tensor,
     scale: torch.Tensor,
     offset: torch.Tensor,
-    amax: torch.Tensor | None,
     gated: bool,
 ) -> torch.Tensor:
     n = qdata.shape[0] // 2 if gated else qdata.shape[0]
-    return x.new_empty((x.shape[0], n), dtype=torch.bfloat16)
+    return codes.new_empty((codes.shape[0], n), dtype=torch.bfloat16)
 
 
-direct_register_custom_op(
-    op_name="fractional_q4_linear",
-    op_func=_fractional_q4_linear,
-    mutates_args=[],
-    fake_impl=_fractional_q4_linear_fake,
-)
+for _name, _func, _fake in (
+    ("fractional_q4_quant", _fractional_q4_quant, _fractional_q4_quant_fake),
+    ("fractional_q4_amax", _fractional_q4_amax, _fractional_q4_amax_fake),
+    ("fractional_q4_gemm", _fractional_q4_gemm, _fractional_q4_gemm_fake),
+):
+    direct_register_custom_op(
+        op_name=_name, op_func=_func, mutates_args=[], fake_impl=_fake
+    )
 
 
 class FractionalQ4Config(QuantizationConfig):
@@ -229,13 +280,34 @@ class FractionalQ4LinearMethod(LinearMethodBase):
             and self.quant_config.global_amax
         )
 
-    def _row_amax(self, layer, x2):
-        if not getattr(layer, "q4_row_parallel", False):
-            return None
-        from vllm.distributed import tensor_model_parallel_all_gather
+    def quantize(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        norm_weight: torch.Tensor | None = None,
+        eps: float = 0.0,
+        gate: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Per-token INT8 activation of ``layer``'s input [T, K], optionally
+        produced in the same kernel: Gemma RMSNorm of ``x`` with
+        ``norm_weight``, or ``sigmoid(gate) * x``."""
+        amax = None
+        if getattr(layer, "q4_row_parallel", False):
+            from vllm.distributed import tensor_model_parallel_all_gather
 
-        amax = x2.abs().amax(dim=-1).float().unsqueeze(0)
-        return tensor_model_parallel_all_gather(amax, dim=0).amax(dim=0)
+            local = torch.ops.vllm.fractional_q4_amax(x, gate).unsqueeze(0)
+            amax = tensor_model_parallel_all_gather(local, dim=0).amax(dim=0)
+        return torch.ops.vllm.fractional_q4_quant(x, norm_weight, eps, gate, amax)
+
+    def apply_quantized(
+        self,
+        layer: torch.nn.Module,
+        qx: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        gated: bool = False,
+    ) -> torch.Tensor:
+        return torch.ops.vllm.fractional_q4_gemm(
+            *qx, layer.q4_qdata, layer.q4_scale, layer.q4_offset, gated
+        )
 
     def apply(
         self,
@@ -243,27 +315,17 @@ class FractionalQ4LinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return self._apply(layer, x, bias, gated=False)
+        x2 = x.reshape(-1, x.shape[-1])
+        out = self.apply_quantized(layer, self.quantize(layer, x2))
+        if bias is not None:
+            out = out + bias
+        return out.reshape(*x.shape[:-1], out.shape[-1])
 
     def apply_gated(self, layer: torch.nn.Module, x: torch.Tensor) -> torch.Tensor:
         """silu(gate) * up of a merged [gate; up] projection, fused into the
         GEMM epilogue."""
-        return self._apply(layer, x, None, gated=True)
-
-    def _apply(self, layer, x, bias, gated):
         x2 = x.reshape(-1, x.shape[-1])
-        if x2.stride(-1) != 1:
-            x2 = x2.contiguous()
-        out = torch.ops.vllm.fractional_q4_linear(
-            x2,
-            layer.q4_qdata,
-            layer.q4_scale,
-            layer.q4_offset,
-            self._row_amax(layer, x2),
-            gated,
-        )
-        if bias is not None:
-            out = out + bias
+        out = self.apply_quantized(layer, self.quantize(layer, x2), gated=True)
         return out.reshape(*x.shape[:-1], out.shape[-1])
 
 

@@ -245,3 +245,68 @@ def test_default_dispatch_paths():
             y_exact = _exact(a, a_scale.double()[:, None], qdata, scale, offset)
             want = _silu_mul_bf16(y_exact.float()) if gated else y_exact.bfloat16()
             torch.testing.assert_close(y.float(), want.float(), rtol=2**-6, atol=1e-2)
+
+
+@pytest.mark.parametrize("m", [1, 7, 48, 300])
+@pytest.mark.parametrize("k", [2048, 6656, 9984])
+def test_fused_quant_matches_two_pass(m, k):
+    from vllm.model_executor.layers.quantization.utils.q4_zpf16_a8 import fused_quant
+
+    x = _activations(m, k, seed=7 * m)
+    x[0, :6] = torch.tensor([0.5, 1.5, -2.5, 127.0, -127.0, 63.5]).bfloat16()
+    want = dispatch.act_quant(x, GS)
+    got = fused_quant.quantize_rows(x, GS)
+    for w, g in zip(want, got):
+        assert torch.equal(w, g)
+    amax = x.float().abs().amax(-1) * 1.5
+    want = dispatch.act_quant(x, GS, amax)
+    got = fused_quant.quantize_rows(x, GS, amax=amax)
+    for w, g in zip(want, got):
+        assert torch.equal(w, g)
+    assert torch.equal(fused_quant.rows_amax(x), x.float().abs().amax(-1))
+
+
+def _mostly_equal(got, want):
+    """Codes from a fused producer: equal except where the producer's BF16
+    output differs by an ulp from PyTorch's (reduction order)."""
+    codes, scale, gsum = got
+    codes_w, scale_w, _ = want
+    same_scale = (scale == scale_w).float().mean().item()
+    diff = (codes.int() - codes_w.int()).abs()
+    rows = scale == scale_w
+    assert same_scale > 0.97, same_scale
+    assert diff[rows].max().item() <= 1
+    assert (diff[rows] > 0).float().mean().item() < 1e-3
+    assert torch.equal(gsum, codes.int().reshape(codes.shape[0], -1, GS).sum(-1))
+
+
+@pytest.mark.parametrize("m", [1, 48, 300])
+def test_fused_norm_quant(m):
+    from vllm.model_executor.layers.layernorm import GemmaRMSNorm
+    from vllm.model_executor.layers.quantization.utils.q4_zpf16_a8 import fused_quant
+
+    k = 6656
+    norm = GemmaRMSNorm(k, eps=1e-5).cuda().to(torch.bfloat16)
+    with torch.no_grad():
+        norm.weight.copy_(torch.randn(k, device="cuda") * 0.3)
+    x = _activations(m, k, seed=m) * 3
+    want = dispatch.act_quant(norm.forward_native(x), GS)
+    got = fused_quant.quantize_rows(x, GS, norm.weight, norm.variance_epsilon)
+    _mostly_equal(got, want)
+
+
+@pytest.mark.parametrize("m", [1, 48, 300])
+def test_fused_gate_quant(m):
+    from vllm.model_executor.layers.quantization.utils.q4_zpf16_a8 import fused_quant
+
+    k = 2048
+    a = _activations(m, k, seed=m)
+    big = _activations(m, 2 * k + 256, seed=m + 1)
+    gate = big[:, 256 : 256 + k]  # a strided view, like the qkvg split
+    prod = torch.sigmoid(gate) * a
+    want = dispatch.act_quant(prod, GS)
+    got = fused_quant.quantize_rows(a, GS, gate=gate)
+    _mostly_equal(got, want)
+    torch.testing.assert_close(
+        fused_quant.rows_amax(a, gate), prod.float().abs().amax(-1), rtol=2**-7, atol=0
+    )

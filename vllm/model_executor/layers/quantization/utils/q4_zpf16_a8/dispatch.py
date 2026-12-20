@@ -54,7 +54,11 @@ PREFILL_DEFAULT = {
 
 
 def act_quant(
-    x: torch.Tensor, group_size: int, amax: torch.Tensor | None = None
+    x: torch.Tensor,
+    group_size: int,
+    amax: torch.Tensor | None = None,
+    block_k: int | None = None,
+    num_warps: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """BF16 [M, K] -> (codes int8 [M, K], scale fp16 [M], group sums int32
     [M, K / group_size]). ``amax`` (fp32 [M]) replaces the row's own amax."""
@@ -66,7 +70,9 @@ def act_quant(
     group_sum = torch.empty((m, k // group_size), device=x.device, dtype=torch.int32)
     if m == 0:
         return codes, scale, group_sum
-    bk = max(group_size, min(4096, triton.next_power_of_2(k)))
+    if block_k is None or num_warps is None:
+        block_k, num_warps = act_quant_launch(m, k)
+    bk = max(group_size, min(block_k, triton.next_power_of_2(k)))
     chunks = triton.cdiv(k, bk)
     # Splitting long rows across programs cuts latency while M is small; past
     # 128 rows the row re-reads cost more than they save.
@@ -83,9 +89,14 @@ def act_quant(
         group_size,
         bk,
         amax is not None,
-        num_warps=16,
+        num_warps=num_warps,
     )
     return codes, scale, group_sum
+
+
+def act_quant_launch(m: int, k: int) -> tuple[int, int]:
+    """(BK, num_warps) of the activation quantizer."""
+    return 4096, 16
 
 
 def _bucket(m: int) -> int:
@@ -303,33 +314,30 @@ def run_quantized(
     return out
 
 
-def reference_linear(
-    x: torch.Tensor,
+def reference_gemm(
+    codes: torch.Tensor,
+    a_scale: torch.Tensor,
     qdata: torch.Tensor,
     scale: torch.Tensor,
     offset: torch.Tensor,
-    amax: torch.Tensor | None = None,
     gated: bool = False,
     rows_per_chunk: int = 8192,
 ) -> torch.Tensor:
     """Meta's eager reference (torchao_8da4w_reference.py) on the kernel
-    layout: the weight dequantized to BF16, the activation fake-quantized per
-    token and rounded to BF16, a BF16 linear; ``gated`` then applies
+    layout: the activation dequantized and rounded to BF16, the weight
+    dequantized to BF16, a BF16 linear; ``gated`` then applies
     ``F.silu(gate) * up`` in BF16."""
     n, half_k = qdata.shape
     k = half_k * 2
     gs = k // scale.shape[1]
-    xf = x.float()
-    row_amax = xf.abs().amax(-1) if amax is None else amax
-    a_scale = (row_amax * (1 / 127)).clamp_min(2**-24).half().float()[:, None]
-    xq = ((xf / a_scale).round().clamp(-127, 127) * a_scale).bfloat16()
+    xq = (codes.float() * a_scale.float()[:, None]).bfloat16()
     outs = []
     for i in range(0, n, rows_per_chunk):
         p = qdata[i : i + rows_per_chunk]
         r = p.shape[0]
         blocks = p.reshape(r, -1, 128)
-        codes = torch.cat((blocks & 15, blocks >> 4), -1).reshape(r, -1, gs).float()
-        w = (codes + offset[i : i + r].float()[..., None]) * scale[i : i + r].float()[
+        codes_w = torch.cat((blocks & 15, blocks >> 4), -1).reshape(r, -1, gs).float()
+        w = (codes_w + offset[i : i + r].float()[..., None]) * scale[i : i + r].float()[
             ..., None
         ]
         outs.append(torch.nn.functional.linear(xq, w.reshape(r, k).bfloat16()))
@@ -350,6 +358,11 @@ def q4_zpf16_a8_linear(
 ) -> torch.Tensor:
     """BF16 ``x`` [M, K] times the packed q4_zpf16 weight [N, K] with per-token
     INT8 activations; ``gated`` returns silu(gate) * up for rows [gate; up]."""
+    from .fused_quant import MAX_ROW, quantize_rows
+
     group_size = x.shape[1] // scale.shape[1]
-    a, a_scale, gsum = act_quant(x, group_size, amax)
+    if x.shape[1] <= MAX_ROW:
+        a, a_scale, gsum = quantize_rows(x, group_size, amax=amax)
+    else:
+        a, a_scale, gsum = act_quant(x, group_size, amax)
     return run_quantized(gated, a, a_scale, gsum, qdata, scale, offset)

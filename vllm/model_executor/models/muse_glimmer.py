@@ -32,6 +32,7 @@ adapter/projection stack.
 """
 
 import bisect
+import dataclasses
 import inspect
 import itertools
 import math
@@ -59,6 +60,7 @@ from vllm.distributed import (
     divide,
     get_pp_group,
     get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_reduce,
 )
 from vllm.inputs import MultiModalDataDict
 from vllm.model_executor.layers.activation import SiluAndMul
@@ -113,6 +115,18 @@ from .utils import (
     maybe_prefix,
 )
 from .vision import get_fp8_padded_hidden_size, is_vit_use_data_parallel
+
+
+def _int8_activation_fused(quant_config, total_num_kv_heads: int) -> bool:
+    """fractional_q4 (Meta INT4 with per-token INT8 activations) quantizes
+    each activation once in the kernel that produces it (the RMSNorms, the
+    output gate) and runs q, k, v and the output gate as one GEMM; the merged
+    projection shards like QKV only when the KV heads split evenly."""
+    return (
+        quant_config is not None
+        and quant_config.get_name() == "fractional_q4"
+        and total_num_kv_heads % get_tensor_model_parallel_world_size() == 0
+    )
 
 
 def _text_config(config):
@@ -1407,7 +1421,14 @@ class MuseGlimmerMLP(nn.Module):
             )
         self.act_fn = SiluAndMul()
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor | tuple[torch.Tensor, ...]) -> torch.Tensor:
+        if isinstance(x, tuple):
+            # Already INT8 (quantized in the pre-feedforward norm).
+            x = self.gate_up_proj.quant_method.apply_quantized(
+                self.gate_up_proj, x, gated=True
+            )
+            x, _ = self.down_proj(x)
+            return x
         apply_gated = getattr(self.gate_up_proj.quant_method, "apply_gated", None)
         if apply_gated is not None:
             # SwiGLU in the GEMM epilogue: the 2F-wide gate/up never reaches memory.
@@ -1457,30 +1478,41 @@ class MuseGlimmerAttention(nn.Module):
         self.qk_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps, has_weight=False)
         self.scale_query_by = config.qk_scale_factor
 
-        self.qkv_proj = QKVParallelLinear(
-            self.hidden_size,
-            self.head_dim,
-            self.total_num_heads,
-            self.total_num_kv_heads,
-            bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.qkv_proj",
-        )
+        self.int8_fused = _int8_activation_fused(quant_config, self.total_num_kv_heads)
+        if self.int8_fused:
+            q_total = self.total_num_heads * self.head_dim
+            kv_total = self.total_num_kv_heads * self.head_dim
+            self.qkvg_proj = MergedColumnParallelLinear(
+                self.hidden_size,
+                [q_total, kv_total, kv_total, q_total],
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.qkvg_proj",
+            )
+        else:
+            self.qkv_proj = QKVParallelLinear(
+                self.hidden_size,
+                self.head_dim,
+                self.total_num_heads,
+                self.total_num_kv_heads,
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.qkv_proj",
+            )
+            self.output_gate_proj = ColumnParallelLinear(
+                self.hidden_size,
+                self.total_num_heads * self.head_dim,
+                bias=False,
+                gather_output=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.output_gate_proj",
+            )
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
             self.hidden_size,
             bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
-        )
-
-        self.output_gate_proj = ColumnParallelLinear(
-            self.hidden_size,
-            self.total_num_heads * self.head_dim,
-            bias=False,
-            gather_output=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.output_gate_proj",
         )
 
         self.rotary_emb = (
@@ -1513,10 +1545,19 @@ class MuseGlimmerAttention(nn.Module):
     def forward(
         self,
         positions: torch.Tensor,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | tuple[torch.Tensor, ...],
     ) -> torch.Tensor:
-        qkv, _ = self.qkv_proj(hidden_states)
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        if self.int8_fused:
+            # hidden_states is the INT8 input_layernorm output.
+            qkvg = self.qkvg_proj.quant_method.apply_quantized(
+                self.qkvg_proj, hidden_states
+            )
+            q, k, v, gate = qkvg.split(
+                [self.q_size, self.kv_size, self.kv_size, self.q_size], dim=-1
+            )
+        else:
+            qkv, _ = self.qkv_proj(hidden_states)
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
         # QK-norm over head_dim, fp32, applied BEFORE RoPE; then pre-scale q.
         q = q.reshape(-1, self.head_dim)
@@ -1530,6 +1571,15 @@ class MuseGlimmerAttention(nn.Module):
             q, k = self.rotary_emb(positions, q, k)
 
         attn_output = self.attn(q, k, v)
+
+        if self.int8_fused:
+            # sigmoid(gate) * attn_output, quantized in one kernel.
+            method = self.o_proj.quant_method
+            qo = method.quantize(self.o_proj, attn_output, gate=gate)
+            output = method.apply_quantized(self.o_proj, qo)
+            if self.o_proj.reduce_results and self.o_proj.tp_size > 1:
+                output = tensor_model_parallel_all_reduce(output)
+            return output
 
         # Gate reads the layer input hidden states (not the attn output).
         gate, _ = self.output_gate_proj(hidden_states)
@@ -1574,6 +1624,13 @@ class MuseGlimmerDecoderLayer(nn.Module):
             config.hidden_size, eps=config.post_norm_eps
         )
 
+    @staticmethod
+    def _norm_quant(norm: GemmaRMSNorm, linear, x: torch.Tensor):
+        """The norm's output as the INT8 activation of ``linear``."""
+        return linear.quant_method.quantize(
+            linear, x, norm_weight=norm.weight, eps=norm.variance_epsilon
+        )
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -1582,13 +1639,23 @@ class MuseGlimmerDecoderLayer(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Gemma2-style sandwich, replicated explicitly (matches HF MuseGlimmer).
         residual = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
+        if self.self_attn.int8_fused:
+            hidden_states = self._norm_quant(
+                self.input_layernorm, self.self_attn.qkvg_proj, hidden_states
+            )
+        else:
+            hidden_states = self.input_layernorm(hidden_states)
         hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
         hidden_states = self.post_attention_layernorm(hidden_states)
         hidden_states = residual + hidden_states
 
         residual = hidden_states
-        hidden_states = self.pre_feedforward_layernorm(hidden_states)
+        if self.self_attn.int8_fused:
+            hidden_states = self._norm_quant(
+                self.pre_feedforward_layernorm, self.mlp.gate_up_proj, hidden_states
+            )
+        else:
+            hidden_states = self.pre_feedforward_layernorm(hidden_states)
         hidden_states = self.mlp(hidden_states)
         hidden_states = self.post_feedforward_layernorm(hidden_states)
         hidden_states = residual + hidden_states
@@ -1783,6 +1850,19 @@ class MuseGlimmerForCausalLM(
         self.text_config = text_config
         self.quant_config = quant_config
         self.has_vision = _muse_glimmer_has_vision(config)
+        if _int8_activation_fused(quant_config, text_config.num_key_value_heads):
+            # q, k, v and the output gate load into one merged projection;
+            # these rules precede the generic ones (vision q/k/v keep those).
+            self.hf_to_vllm_mapper = dataclasses.replace(
+                self.hf_to_vllm_mapper,
+                orig_to_new_stacked={
+                    ".self_attn.q_proj": (".self_attn.qkvg_proj", 0),
+                    ".self_attn.k_proj": (".self_attn.qkvg_proj", 1),
+                    ".self_attn.v_proj": (".self_attn.qkvg_proj", 2),
+                    ".self_attn.output_gate_proj": (".self_attn.qkvg_proj", 3),
+                    **self.hf_to_vllm_mapper.orig_to_new_stacked,
+                },
+            )
 
         with self._mark_language_model(vllm_config):
             self.model = MuseGlimmerModel(
