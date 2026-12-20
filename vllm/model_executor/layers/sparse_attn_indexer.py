@@ -711,6 +711,11 @@ def sparse_attn_indexer(
                 cfg.scheduler_config.max_num_seqs,
                 cfg.scheduler_config.max_num_batched_tokens,
             ) * (1 + cfg.num_speculative_tokens)
+        if _decode_row_cap_applies(dcp_world_size, candidate_blocks):
+            # Larger decode batches score their rows in chunks of this size.
+            max_decode_tokens = min(
+                max_decode_tokens, envs.VLLM_SPARSE_INDEXER_MAX_DECODE_ROWS
+            )
 
         # Needed with the fused kernel too: chunks fused_mqa_topk_chunk keeps
         # dense take this path (row-split to stay within the budget).
@@ -1205,111 +1210,138 @@ def sparse_attn_indexer(
                         end,
                     )
                 return topk_indices_buffer
-        # With localized (DCP) seq_lens a row scores only this rank's KV
-        # shard: size its logits by that, not by the whole model length.
-        decode_width = max_model_len
-        if decode_metadata.global_seq_lens is not None:
-            decode_width = dcp_decode_logits_width(
-                max_model_len, dcp_world_size, cp_kv_cache_interleave_size
-            )
-        if current_platform.is_xpu():
-            if padded_q_scale is not None:
-                raise RuntimeError("XPU fp8_paged_mqa_logits does not support FP4 Q")
-            seq_lens_xpu = (
-                seq_lens[:, -1].contiguous() if seq_lens.ndim == 2 else seq_lens
-            )
-            logits = torch.ops.vllm.xpu_fp8_paged_mqa_logits(
-                padded_q_quant_cast,
-                kv_cache,
-                weights[:num_padded_tokens],
-                seq_lens_xpu,
-                decode_metadata.block_table,
-                decode_metadata.schedule_metadata,
-                decode_width,
-            )
-        else:
-            padded_q_scale, decode_weights = mqa_logits_mx_inputs(
+        row_cap = envs.VLLM_SPARSE_INDEXER_MAX_DECODE_ROWS
+        if (
+            0 < row_cap < num_padded_tokens
+            and _decode_row_cap_applies(dcp_world_size, candidate_blocks)
+            and decode_metadata.global_seq_lens is None
+            and decode_metadata.indices is None
+            and not current_platform.is_xpu()
+        ):
+            # The memory profile reserved decode logits for row_cap rows.
+            topk_indices = topk_indices_buffer[:num_padded_tokens, :topk_tokens]
+            _decode_rows_in_chunks(
                 padded_q_quant_cast,
                 padded_q_scale,
                 weights[:num_padded_tokens],
-                logits_dtype,
-            )
-            logits = fp8_fp4_paged_mqa_logits(
-                (padded_q_quant_cast, padded_q_scale),
                 kv_cache,
-                decode_weights,
                 seq_lens,
-                decode_metadata.block_table,
-                decode_metadata.schedule_metadata,
-                max_model_len=decode_width,
-                logits_dtype=logits_dtype,
-                indices=decode_metadata.indices,
+                decode_metadata,
+                next_n,
+                max(1, row_cap // next_n),
+                max_model_len,
+                logits_dtype,
+                topk_backend,
+                topk_tokens,
+                topk_indices,
+                attn_metadata_narrowed.max_seq_len,
             )
-            # Keeping bf16 halves top-k/candidate reads. SM100 decode is varlen:
-            # one context length per row.
-            if dcp_world_size != 1 or not get_indexer_topk(
-                topk_backend
-            ).takes_bf16_logits(logits, topk_tokens, logits.shape[0]):
-                logits = as_fp32_logits(logits, seq_lens.view(-1))
-        num_rows = logits.shape[0]
-        if candidate_blocks is not None:
-            # Two-level selection (v4.1) on the decode logits; columns are
-            # request-local compressed positions. seq_lens is (B, next_n)
-            # for native spec decode (per-row effective lens) and (B, 1)
-            # otherwise.
-            vis = seq_lens.reshape(-1)
-            row_repeat = next_n if vis.numel() != num_rows else 1
-            vis = vis[:num_rows]
-            decode_candidates = candidate_blocks[:num_rows]
-            if candidate_write:
-                _select_candidate_blocks(
-                    logits,
-                    None,
-                    vis,
-                    decode_candidates.shape[1],
-                    candidate_block_size,
-                    decode_candidates,
-                    row_repeat,
-                    score_dtype=(
-                        torch.float32
-                        if topk_backend in ("auto", "cooperative", "persistent")
-                        else None
-                    ),
+        else:
+            # With localized (DCP) seq_lens a row scores only this rank's KV
+            # shard: size its logits by that, not by the whole model length.
+            decode_width = max_model_len
+            if decode_metadata.global_seq_lens is not None:
+                decode_width = dcp_decode_logits_width(
+                    max_model_len, dcp_world_size, cp_kv_cache_interleave_size
+                )
+            if current_platform.is_xpu():
+                if padded_q_scale is not None:
+                    raise RuntimeError("XPU fp8_paged_mqa_logits does not support FP4 Q")
+                seq_lens_xpu = (
+                    seq_lens[:, -1].contiguous() if seq_lens.ndim == 2 else seq_lens
+                )
+                logits = torch.ops.vllm.xpu_fp8_paged_mqa_logits(
+                    padded_q_quant_cast,
+                    kv_cache,
+                    weights[:num_padded_tokens],
+                    seq_lens_xpu,
+                    decode_metadata.block_table,
+                    decode_metadata.schedule_metadata,
+                    decode_width,
                 )
             else:
-                _apply_candidate_mask(
-                    logits,
-                    None,
-                    vis,
-                    decode_candidates,
-                    candidate_block_size,
-                    row_repeat,
+                padded_q_scale, decode_weights = mqa_logits_mx_inputs(
+                    padded_q_quant_cast,
+                    padded_q_scale,
+                    weights[:num_padded_tokens],
+                    logits_dtype,
                 )
-        topk_indices = topk_indices_buffer[:num_padded_tokens, :topk_tokens]
+                logits = fp8_fp4_paged_mqa_logits(
+                    (padded_q_quant_cast, padded_q_scale),
+                    kv_cache,
+                    decode_weights,
+                    seq_lens,
+                    decode_metadata.block_table,
+                    decode_metadata.schedule_metadata,
+                    max_model_len=decode_width,
+                    logits_dtype=logits_dtype,
+                    indices=decode_metadata.indices,
+                )
+                # Keeping bf16 halves top-k/candidate reads. SM100 decode is varlen:
+                # one context length per row.
+                if dcp_world_size != 1 or not get_indexer_topk(
+                    topk_backend
+                ).takes_bf16_logits(logits, topk_tokens, logits.shape[0]):
+                    logits = as_fp32_logits(logits, seq_lens.view(-1))
+            num_rows = logits.shape[0]
+            if candidate_blocks is not None:
+                # Two-level selection (v4.1) on the decode logits; columns are
+                # request-local compressed positions. seq_lens is (B, next_n)
+                # for native spec decode (per-row effective lens) and (B, 1)
+                # otherwise.
+                vis = seq_lens.reshape(-1)
+                row_repeat = next_n if vis.numel() != num_rows else 1
+                vis = vis[:num_rows]
+                decode_candidates = candidate_blocks[:num_rows]
+                if candidate_write:
+                    _select_candidate_blocks(
+                        logits,
+                        None,
+                        vis,
+                        decode_candidates.shape[1],
+                        candidate_block_size,
+                        decode_candidates,
+                        row_repeat,
+                        score_dtype=(
+                            torch.float32
+                            if topk_backend in ("auto", "cooperative", "persistent")
+                            else None
+                        ),
+                    )
+                else:
+                    _apply_candidate_mask(
+                        logits,
+                        None,
+                        vis,
+                        decode_candidates,
+                        candidate_block_size,
+                        row_repeat,
+                    )
+            topk_indices = topk_indices_buffer[:num_padded_tokens, :topk_tokens]
 
-        # The backend comes from the layer (config is only readable at model
-        # construction); dispatchers are cached per backend.
-        get_indexer_topk(topk_backend)(
-            logits,
-            seq_lens,
-            next_n,
-            topk_indices,
-            topk_tokens,
-            attn_metadata_narrowed.max_seq_len,
-        )
-
-        if decode_metadata.global_seq_lens is not None:
-            _merge_dcp_topk_global(
+            # The backend comes from the layer (config is only readable at model
+            # construction); dispatchers are cached per backend.
+            get_indexer_topk(topk_backend)(
                 logits,
+                seq_lens,
+                next_n,
                 topk_indices,
                 topk_tokens,
-                dcp_rank,
-                dcp_world_size,
-                cp_kv_cache_interleave_size,
-                logits_dtype=logits_dtype,
-                num_positions=max_model_len,
-                direct_max_rows=dcp_direct_topk_max_rows,
+                attn_metadata_narrowed.max_seq_len,
             )
+
+            if decode_metadata.global_seq_lens is not None:
+                _merge_dcp_topk_global(
+                    logits,
+                    topk_indices,
+                    topk_tokens,
+                    dcp_rank,
+                    dcp_world_size,
+                    cp_kv_cache_interleave_size,
+                    logits_dtype=logits_dtype,
+                    num_positions=max_model_len,
+                    direct_max_rows=dcp_direct_topk_max_rows,
+                )
 
         if needs_padded_path:
             # if padded, we need to unpack
@@ -1323,6 +1355,67 @@ def sparse_attn_indexer(
             )
 
     return topk_indices_buffer
+
+
+
+def _decode_row_cap_applies(
+    dcp_world_size: int, candidate_blocks: torch.Tensor | None
+) -> bool:
+    """Whether VLLM_SPARSE_INDEXER_MAX_DECODE_ROWS bounds the decode logits:
+    the sm_80 path only, without DCP or candidate filtering."""
+    if envs.VLLM_SPARSE_INDEXER_MAX_DECODE_ROWS <= 0:
+        return False
+    from vllm.utils.mqa_logits_torch import use_torch_mqa_logits
+
+    return dcp_world_size == 1 and candidate_blocks is None and use_torch_mqa_logits()
+
+
+def _decode_rows_in_chunks(
+    q: torch.Tensor,
+    q_scale: torch.Tensor | None,
+    weights: torch.Tensor,
+    kv_cache: torch.Tensor,
+    seq_lens: torch.Tensor,
+    decode_metadata,
+    next_n: int,
+    reqs_per_chunk: int,
+    max_model_len: int,
+    logits_dtype: torch.dtype,
+    topk_backend: str,
+    topk_tokens: int,
+    topk_indices: torch.Tensor,
+    max_seq_len: int,
+) -> None:
+    """Decode logits and top-k for whole requests at a time, so the logits
+    never exceed `reqs_per_chunk * next_n` rows. Each row's logits and top-k
+    depend on that row alone, so the result equals the unchunked one."""
+    topk = get_indexer_topk(topk_backend)
+    batch_size = q.shape[0]
+    for b0 in range(0, batch_size, reqs_per_chunk):
+        b1 = min(batch_size, b0 + reqs_per_chunk)
+        r0, r1 = b0 * next_n, b1 * next_n
+        q_c = q[b0:b1]
+        s_c, w_c = mqa_logits_mx_inputs(
+            q_c,
+            q_scale[b0:b1] if q_scale is not None else None,
+            weights[r0:r1],
+            logits_dtype,
+        )
+        seq_c = seq_lens[b0:b1]
+        logits = fp8_fp4_paged_mqa_logits(
+            (q_c, s_c),
+            kv_cache,
+            w_c,
+            seq_c,
+            decode_metadata.block_table[b0:b1],
+            decode_metadata.schedule_metadata,
+            max_model_len=max_model_len,
+            logits_dtype=logits_dtype,
+        )
+        if not topk.takes_bf16_logits(logits, topk_tokens, logits.shape[0]):
+            logits = as_fp32_logits(logits, seq_c.reshape(-1))
+        topk(logits, seq_c, next_n, topk_indices[r0:r1], topk_tokens, max_seq_len)
+        del logits
 
 
 def sparse_attn_indexer_fake(

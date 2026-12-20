@@ -76,6 +76,7 @@ if TYPE_CHECKING:
     VLLM_USE_FUSED_MQA_TOPK: bool = True
     VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: int = 512
     VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB: int = 2048
+    VLLM_SPARSE_INDEXER_MAX_DECODE_ROWS: int = 0
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
     VLLM_XPU_PP_MICROBATCH: bool = True
     VLLM_DISTRIBUTED_USE_SPLIT_GROUP: bool = False
@@ -1228,6 +1229,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Per-chunk decode logits budget (MiB) for the SM100 sparse indexer;
     # 0 disables decode chunking.
+    # sm_80 sparse indexer: most decode rows whose logits are scored at once;
+    # the memory profile reserves that many (0: max_num_seqs * (1 + drafts)).
+    # With PP decode cohort balancing a step holds at most
+    # ceil(max_num_seqs / pp_size) decodes.
+    "VLLM_SPARSE_INDEXER_MAX_DECODE_ROWS": lambda: int(
+        os.getenv("VLLM_SPARSE_INDEXER_MAX_DECODE_ROWS", "0")
+    ),
     "VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB": lambda: int(
         os.getenv("VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB", "2048")
     ),
