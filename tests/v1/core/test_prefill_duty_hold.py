@@ -100,3 +100,82 @@ def test_exempt_tokens_are_capped_per_window():
     for _ in range(4):
         _step(scheduler)
     assert all(scheduler.requests[r].num_computed_tokens > 0 for r in waiting)
+
+
+def test_decode_rate_lands_near_the_target(monkeypatch):
+    """Decodes accepting a varying number of drafts per step get about the
+    target rate during a long prefill: the slowest not below it, the typical
+    one not far above it."""
+    import random
+    import statistics
+
+    from vllm.v1.core.sched import scheduler as scheduler_module
+    from vllm.v1.outputs import DraftTokenIds
+
+    clock = [1000.0]
+    monkeypatch.setattr(scheduler_module.time, "monotonic", lambda: clock[0])
+    rng = random.Random(0)
+    target = 25.0
+    # Small steps so a prompt within the test model's 2,048-token context
+    # takes ~60 chunks: 8 decodes of 4 tokens each leave 32 for the chunk.
+    scheduler = create_scheduler(
+        max_num_batched_tokens=64, max_num_seqs=32, num_speculative_tokens=3
+    )
+    scheduler.prefill_duty_tps = target
+    scheduler.prefill_duty_max_steps = 256
+    scheduler.prefill_hold_exempt_tokens = 16
+    scheduler._duty_file = None
+    decoders = [f"dec{i}" for i in range(8)]
+    for req_id in decoders:
+        _add(scheduler, req_id, 16)
+
+    def step() -> dict[str, int]:
+        output = scheduler.schedule()
+        req_ids = list(output.num_scheduled_tokens)
+        sampled = []
+        for r in req_ids:
+            if scheduler.requests[r].is_prefill_chunk:
+                sampled.append([])
+            elif r in output.scheduled_spec_decode_tokens:
+                # 1-4 tokens per verify step, 2.5 on average.
+                sampled.append([0] * (1 + rng.randint(0, 3)))
+            else:
+                sampled.append([0])
+        prefill = any(
+            n > 1 + len(output.scheduled_spec_decode_tokens.get(r, ()))
+            for r, n in output.num_scheduled_tokens.items()
+        )
+        # A chunk-carrying step takes as long as several decode steps.
+        clock[0] += 0.15 if prefill else 0.02
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=req_ids,
+                sampled_token_ids=sampled,
+                logprobs=None,
+                prompt_logprobs_dict={},
+                pooler_output=[],
+            ),
+        )
+        decoding = [
+            r for r in req_ids if not scheduler.requests[r].is_prefill_chunk
+        ]
+        scheduler.update_draft_token_ids(
+            DraftTokenIds(decoding, [[0, 0, 0] for _ in decoding])
+        )
+        return dict(output.num_scheduled_tokens)
+
+    for _ in range(20):
+        step()
+    _add(scheduler, "cold", 1900)
+    start = clock[0]
+    tokens0 = {r: scheduler.requests[r].num_output_tokens for r in decoders}
+    while scheduler.requests["cold"].num_output_tokens == 0:
+        step()
+    elapsed = clock[0] - start
+    rates = [
+        (scheduler.requests[r].num_output_tokens - tokens0[r]) / elapsed
+        for r in decoders
+    ]
+    assert min(rates) >= target, rates
+    assert statistics.median(rates) <= 1.2 * target, rates

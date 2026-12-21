@@ -102,6 +102,14 @@ from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
 
+# Bounds of a decoding request's balance against the prefill hold's target,
+# in seconds of the target rate. The debt bound is long enough to average
+# draft acceptance over several prefill chunks. The credit bound is shorter: a
+# request's lucky steps carry over, but its fast decode before a prefill
+# arrives buys at most one chunk-carrying step past the hold.
+PREFILL_DUTY_CREDIT_SECONDS = 0.2
+PREFILL_DUTY_DEBT_SECONDS = 0.5
+
 
 class Scheduler(SchedulerInterface):
     _encoder_cache_epoch: int = 0
@@ -559,11 +567,12 @@ class Scheduler(SchedulerInterface):
         self._duty_file = envs.VLLM_PREFILL_DECODE_TARGET_FILE
         self._duty_defaults = (self.prefill_duty_tps, self.prefill_duty_max_steps)
         self._duty_file_read = 0.0
-        # Time the last prefill chunk was scheduled, decode-only steps since,
-        # and per decoding request (since when, output tokens then).
+        # Time the last prefill chunk was scheduled and decode-only steps since.
         self._duty_since: float | None = None
         self._duty_steps = 0
-        self._duty_base: dict[str, tuple[float, int]] = {}
+        # Per decoding request: (time, output tokens) when last checked, and its
+        # token balance against the target rate (see _prefill_duty_hold).
+        self._duty_credit: dict[str, tuple[float, int, float]] = {}
         # Prefill tails up to this many uncached tokens pass the hold: they are
         # one short step, and holding them makes a cached turn wait like a
         # cold prompt. Within one hold window the tails that pass may total at
@@ -581,34 +590,54 @@ class Scheduler(SchedulerInterface):
 
         A prefill step of max_num_batched_tokens takes tens of decode steps'
         time, so alternating one prefill step with one decode step leaves the
-        decodes a few tokens per second. Here prefill chunks wait until every
-        decoding request has averaged the target rate since the last chunk was
-        scheduled; that window includes the prefill step itself, so over a
-        cycle the decodes get the target and the prefill the rest of the
-        time. Bounded by VLLM_PREFILL_DECODE_MAX_STEPS decode-only steps.
+        decodes a few tokens per second. Here each decoding request keeps a
+        balance: tokens received minus the target rate times the time elapsed.
+        Prefill chunks wait while any balance is negative, so over time the
+        slowest request decodes at the target and the prefill gets the rest.
+
+        The balance carries over between prefill chunks. Measured per chunk,
+        a few draft-accepting steps per window make each request's count
+        noisy, tokens still in flight land in the next window, and waiting
+        until the least lucky request reaches the target gives the typical
+        one far more. Carried over, that noise and lag cancel out. The balance
+        is clipped (PREFILL_DUTY_CREDIT_SECONDS, PREFILL_DUTY_DEBT_SECONDS): a
+        request does not bank its fast decode from before a prefill arrives,
+        nor an unbounded debt from windows the MAX_STEPS bound cut short.
+
+        Bounded by VLLM_PREFILL_DECODE_MAX_STEPS decode-only steps.
         """
-        if (
-            not self.prefill_duty_tps
-            or self._duty_since is None
-            or self._duty_steps >= self.prefill_duty_max_steps
-        ):
+        tps = self.prefill_duty_tps
+        if not tps:
+            self._duty_credit.clear()
             return False
         now = time.monotonic()
+        credit_cap = tps * PREFILL_DUTY_CREDIT_SECONDS
+        debt_cap = tps * PREFILL_DUTY_DEBT_SECONDS
+        credit: dict[str, tuple[float, int, float]] = {}
         hold = False
         for request in self.running:
             if request.is_prefill_chunk or self._needs_no_more_steps(request):
                 # A request that takes no more steps cannot catch up, and would
                 # hold every chunk for the whole MAX_STEPS.
                 continue
-            base = self._duty_base.get(request.request_id)
-            if base is None:
-                # Started decoding since: measured from now on.
-                self._duty_base[request.request_id] = (now, request.num_output_tokens)
-                continue
-            since, tokens = base
-            if request.num_output_tokens - tokens < self.prefill_duty_tps * (now - since):
-                hold = True
-        return hold
+            req_id = request.request_id
+            tokens = request.num_output_tokens
+            last = self._duty_credit.get(req_id)
+            if last is None:
+                # Started decoding since the last check: measured from now on.
+                balance = 0.0
+            else:
+                since, tokens_then, balance = last
+                balance += tokens - tokens_then - tps * (now - since)
+                balance = min(credit_cap, max(-debt_cap, balance))
+            credit[req_id] = (now, tokens, balance)
+            hold |= balance < 0
+        self._duty_credit = credit
+        return (
+            hold
+            and self._duty_since is not None
+            and self._duty_steps < self.prefill_duty_max_steps
+        )
 
     def _duty_exempt(self, uncached: int) -> bool:
         """Whether a prefill with `uncached` tokens left passes an active
@@ -642,6 +671,8 @@ class Scheduler(SchedulerInterface):
     ) -> None:
         """Start a new window when this step schedules prefill tokens (more
         than a decode step's 1 + drafts for some request) beyond exempt tails.
+        A window bounds the hold at VLLM_PREFILL_DECODE_MAX_STEPS steps and
+        the exempt tails at VLLM_PREFILL_HOLD_EXEMPT_TOKENS tokens.
 
         A step whose only prefills are tails of at most
         VLLM_PREFILL_HOLD_EXEMPT_TOKENS uncached tokens counts as a held step:
@@ -666,15 +697,9 @@ class Scheduler(SchedulerInterface):
             # not hold prefills forever.
             self._duty_steps += 1
             return
-        now = time.monotonic()
-        self._duty_since = now
+        self._duty_since = time.monotonic()
         self._duty_steps = 0
         self._duty_exempt_used = 0
-        self._duty_base = {
-            r.request_id: (now, r.num_output_tokens)
-            for r in self.running
-            if not r.is_prefill_chunk
-        }
 
     def _drafts_unused(
         self, request: Request, num_computed_tokens: int, num_new_tokens: int
