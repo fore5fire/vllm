@@ -2541,6 +2541,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.draft_tokens_handler.set_draft_tokens(
                 input_batch, draft_tokens[:, :num_spec_tokens]
             )
+            if envs.VLLM_DRAFTS_IN_OUTPUT and input_batch.has_structured_output_reqs:
+                async_output.attach_draft_tokens(
+                    self.draft_tokens_handler.snapshot(input_batch.req_ids)
+                )
             # Drafts aren't used when none were proposed this step (e.g. skip_drafts).
             if self.pp_handler is not None and num_spec_tokens > 0:
                 self.pp_handler.broadcast_drafts(draft_tokens)

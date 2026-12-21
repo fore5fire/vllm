@@ -44,8 +44,10 @@ class _PendingCopy:
     event: torch.Event | None
 
     def wait(self) -> None:
-        if self.event is not None:
-            self.event.synchronize()
+        # Read once: the output thread waits on copies the step thread may too.
+        event = self.event
+        if event is not None:
+            event.synchronize()
             self.event = None
 
 
@@ -103,6 +105,12 @@ class DraftTokensHandler:
     def discard(self, req_id: str) -> None:
         self._draft_tokens_by_req.pop(req_id, None)
 
+    def snapshot(self, req_ids: Iterable[str]) -> "PendingDraftTokens":
+        """The latest drafts of `req_ids`, to read once their copy is done."""
+        return PendingDraftTokens(
+            [(req_id, self._draft_tokens_by_req[req_id]) for req_id in req_ids]
+        )
+
     def get_draft_tokens(self) -> DraftTokenIds | None:
         """Return the latest drafts needed for the current step's grammar bitmask.
         Requests without retained drafts are omitted.
@@ -126,6 +134,24 @@ class DraftTokensHandler:
                 draft_token_ids.append(ids.tolist())
 
         return DraftTokenIds(out_req_ids, draft_token_ids)
+
+
+@dataclass(slots=True)
+class PendingDraftTokens:
+    # (req_id, drafts) as DraftTokensHandler holds them. Captured on the step's
+    # thread, since later steps replace the handler's entries.
+    entries: list[tuple[str, "tuple[np.ndarray, _PendingCopy] | int"]]
+
+    def get(self) -> DraftTokenIds:
+        draft_token_ids: list[list[int]] = []
+        for _, drafts in self.entries:
+            if isinstance(drafts, int):
+                draft_token_ids.append([-1] * drafts)
+            else:
+                ids, copy = drafts
+                copy.wait()
+                draft_token_ids.append(ids.tolist())
+        return DraftTokenIds([req_id for req_id, _ in self.entries], draft_token_ids)
 
 
 def get_parallel_drafting_token_id(hf_config) -> int:

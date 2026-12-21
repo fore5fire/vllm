@@ -174,6 +174,9 @@ class Request:
         self.num_output_placeholders = 0
         # In-flight steps that added to num_output_placeholders.
         self.num_output_placeholder_steps = 0
+        # Drafts proposed in the request's last step whose output has been
+        # processed, if that output carried them (VLLM_DRAFTS_IN_OUTPUT).
+        self.output_draft_token_ids: list[int] | None = None
         # Tokens of output in flight when the request was preempted: delivered
         # on return, but must not mutate the reset counters.
         self.num_stale_output_tokens = 0

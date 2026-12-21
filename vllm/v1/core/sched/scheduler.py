@@ -2934,6 +2934,8 @@ class Scheduler(SchedulerInterface):
         req_indices = {
             req_id: i for i, req_id in enumerate(model_runner_output.req_ids)
         }
+        if envs.VLLM_DRAFTS_IN_OUTPUT:
+            self._record_output_drafts(model_runner_output)
         for req_id, num_tokens_scheduled in num_scheduled_tokens.items():
             assert num_tokens_scheduled > 0
             request = self.requests.get(req_id)
@@ -3629,6 +3631,44 @@ class Scheduler(SchedulerInterface):
             request.spec_token_ids = self.structured_output_manager.trim_spec_tokens(
                 request, spec_token_ids
             )
+
+    def _record_output_drafts(self, model_runner_output: ModelRunnerOutput) -> None:
+        drafts = model_runner_output.draft_token_ids
+        by_req = (
+            dict(zip(drafts.req_ids, drafts.draft_token_ids))
+            if drafts is not None
+            else {}
+        )
+        for req_id in model_runner_output.req_ids:
+            if (request := self.requests.get(req_id)) is not None:
+                # A step without drafts in its output clears them, so a later
+                # verify step never takes drafts older than the worker's.
+                request.output_draft_token_ids = by_req.get(req_id)
+
+    def draft_token_ids_from_outputs(
+        self, scheduler_output: SchedulerOutput
+    ) -> DraftTokenIds | None:
+        """The drafts the worker holds for this step's spec-decode requests,
+        known from step outputs: for each request, those its previous step
+        proposed, when that step's output has been processed and no other step
+        of it is in flight. None if any request's are not known that way."""
+        if not envs.VLLM_DRAFTS_IN_OUTPUT:
+            return None
+        req_ids: list[str] = []
+        draft_token_ids: list[list[int]] = []
+        for req_id in scheduler_output.scheduled_spec_decode_tokens:
+            request = self.requests.get(req_id)
+            if (
+                request is None
+                or request.output_draft_token_ids is None
+                # This step is the only one of the request in flight.
+                or request.num_output_placeholder_steps != 1
+            ):
+                return None
+            req_ids.append(req_id)
+            # update_draft_token_ids_in_output trims and pads it in place.
+            draft_token_ids.append(list(request.output_draft_token_ids))
+        return DraftTokenIds(req_ids, draft_token_ids)
 
     def update_draft_token_ids_in_output(
         self, draft_token_ids: DraftTokenIds, scheduler_output: SchedulerOutput

@@ -120,7 +120,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
 )
 from vllm.v1.metrics.stats import SchedulerIterationDetails, SchedulerStats
-from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder, bytestr
 from vllm.v1.structured_output import StructuredOutputManager
@@ -801,7 +801,9 @@ class EngineCore:
             else:
                 if not scheduler_output.pending_structured_output_tokens:
                     if scheduler_output.has_structured_output_spec_decode:
-                        draft_token_ids = self.model_executor.take_draft_token_ids()
+                        draft_token_ids = self._take_draft_token_ids(
+                            scheduler_output
+                        )
                         if draft_token_ids is not None:
                             self.scheduler.update_draft_token_ids_in_output(
                                 draft_token_ids, scheduler_output
@@ -872,7 +874,9 @@ class EngineCore:
             # Update the deferred scheduler output before computing its grammar
             # bitmask.
             if deferred_scheduler_output.has_structured_output_spec_decode:
-                draft_token_ids = self.model_executor.take_draft_token_ids()
+                draft_token_ids = self._take_draft_token_ids(
+                    deferred_scheduler_output
+                )
                 if draft_token_ids is not None:
                     # Update the draft token ids in the scheduler output while
                     # preserving the worker-provided draft slots.
@@ -888,6 +892,19 @@ class EngineCore:
             batch_queue.appendleft((future, deferred_scheduler_output, exec_future))
 
         return engine_core_outputs, model_executed
+
+    def _take_draft_token_ids(
+        self, scheduler_output: SchedulerOutput
+    ) -> DraftTokenIds | None:
+        """Drafts for a structured-output verify step: from processed step
+        outputs when they cover it, otherwise from the workers. Asking the
+        workers waits until every step already sent has run."""
+        draft_token_ids = self.scheduler.draft_token_ids_from_outputs(
+            scheduler_output
+        )
+        if draft_token_ids is None:
+            draft_token_ids = self.model_executor.take_draft_token_ids()
+        return draft_token_ids
 
     def _process_aborts_queue(self):
         if not self.aborts_queue.empty():

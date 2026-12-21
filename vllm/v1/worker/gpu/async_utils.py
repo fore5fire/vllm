@@ -22,6 +22,7 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput, SamplingMaskTensors
 from vllm.v1.worker.utils import raise_if_nan_logits
 
 if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.spec_decode.utils import PendingDraftTokens
     from vllm.distributed.aux_output_connector.worker import PendingAuxOutput
     from vllm.distributed.kv_transfer.kv_checksum.worker import PendingKVChecksums
     from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -140,6 +141,8 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.pending_aux_output = pending_aux_output
         self.num_drafted_tokens_per_req = num_drafted_tokens_per_req
         self.num_verified_tokens_per_req = num_verified_tokens_per_req
+        # Set by attach_draft_tokens.
+        self.pending_draft_tokens: "PendingDraftTokens | None" = None
         # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
         self.copy_event = torch.Event(blocking=True)
         self._has_fault: torch.Tensor | None = None
@@ -198,6 +201,10 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.copy_stream.wait_stream(main_stream)
         self.copy_event.record(self.copy_stream)
 
+    def attach_draft_tokens(self, pending: "PendingDraftTokens") -> None:
+        """Return the drafts proposed after this step with its output."""
+        self.pending_draft_tokens = pending
+
     def get_output(self) -> ModelRunnerOutput:
         try:
             self.copy_event.synchronize()
@@ -222,6 +229,9 @@ class AsyncOutput(AsyncModelRunnerOutput):
             num_verified = self.num_verified_tokens_per_req_np.tolist()
             self.model_runner_output.num_drafted_tokens_per_req = num_drafted
             self.model_runner_output.num_verified_tokens_per_req = num_verified
+
+        if self.pending_draft_tokens is not None:
+            self.model_runner_output.draft_token_ids = self.pending_draft_tokens.get()
 
         if self.sampling_mask_tensors is not None:
             self.model_runner_output.sampling_masks = (

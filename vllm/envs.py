@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     VLLM_PREFILL_HOLD_EXEMPT_TOKENS: int = 0
     VLLM_SCHED_SKIP_UNFIT_WAITING: bool = False
     VLLM_PP_DECODE_COHORT_BALANCE: bool = False
+    VLLM_DRAFTS_IN_OUTPUT: bool = False
     VLLM_INDEXER_FAST_TOPK: bool = False
     VLLM_RINGBUFFER_WARNING_INTERVAL: int = 60
     VLLM_NCCL_SO_PATH: str | None = None
@@ -833,6 +834,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # times produced.
     "VLLM_PP_DECODE_COHORT_BALANCE": lambda: bool(
         int(os.getenv("VLLM_PP_DECODE_COHORT_BALANCE", "0"))
+    ),
+    # Spec decode with structured outputs: each step's output carries the
+    # drafts proposed for its requests, so the engine builds the next verify
+    # step's grammar bitmask without a take_draft_token_ids call, which waits
+    # for every step already sent and so keeps one step in flight.
+    "VLLM_DRAFTS_IN_OUTPUT": lambda: bool(
+        int(os.getenv("VLLM_DRAFTS_IN_OUTPUT", "0"))
     ),
     # Sparse indexer decode top-k on FP32 logits through the sampled-cutoff
     # Triton kernels (indexer_fast_topk): the same index sets as the CUDA

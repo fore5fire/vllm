@@ -352,6 +352,10 @@ class ModelRunnerOutput:
     # req_ids order.
     num_verified_tokens_per_req: list[int] | None = None
 
+    # The drafts proposed in this step for its requests (VLLM_DRAFTS_IN_OUTPUT,
+    # steps with structured-output requests only).
+    draft_token_ids: "DraftTokenIds | None" = None
+
     aux_output_connector_output: dict[str, AuxRequestOutput] | None = None
     aux_dropped_objects: list[str] | None = None
 
