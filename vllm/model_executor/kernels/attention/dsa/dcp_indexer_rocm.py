@@ -13,27 +13,39 @@ from vllm.v1.attention.backends.utils import (
 FP8_DTYPE = current_platform.fp8_dtype()
 
 
-@triton.jit
+# Row count, logits width and row strides change with every prefill chunk and
+# context length; as constexprs (or specialized ints) each new shape would
+# JIT-compile the kernel again, stalling the step for tens of milliseconds.
+@triton.jit(
+    do_not_specialize=[
+        "rank",
+        "rows",
+        "width",
+        "logits_stride0",
+        "indices_stride0",
+        "starts_stride",
+    ]
+)
 def _pack_candidates_kernel(
     logits,
     indices,
     row_starts,
     output,
     rank,
-    rows: tl.constexpr,
+    rows,
     k: tl.constexpr,
-    width: tl.constexpr,
-    logits_stride0: tl.constexpr,
+    width,
+    logits_stride0,
     logits_stride1: tl.constexpr,
-    indices_stride0: tl.constexpr,
+    indices_stride0,
     indices_stride1: tl.constexpr,
-    starts_stride: tl.constexpr,
+    starts_stride,
     world_size: tl.constexpr,
     interleave: tl.constexpr,
     has_offsets: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     row, col = offsets // k, offsets % k
     mask = row < rows
     local = tl.load(
