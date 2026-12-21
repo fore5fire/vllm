@@ -566,8 +566,11 @@ class Scheduler(SchedulerInterface):
         self._duty_base: dict[str, tuple[float, int]] = {}
         # Prefill tails up to this many uncached tokens pass the hold: they are
         # one short step, and holding them makes a cached turn wait like a
-        # cold prompt.
+        # cold prompt. Within one hold window the tails that pass may total at
+        # most this many tokens too (one step's worth of prefill), so a stream
+        # of short prompts cannot take the decode time the hold protects.
         self.prefill_hold_exempt_tokens = envs.VLLM_PREFILL_HOLD_EXEMPT_TOKENS
+        self._duty_exempt_used = 0
         # A waiting request whose chunk does not fit the step's leftover budget
         # is passed over instead of blocking the queue behind it.
         self.skip_unfit_waiting = envs.VLLM_SCHED_SKIP_UNFIT_WAITING
@@ -607,6 +610,17 @@ class Scheduler(SchedulerInterface):
                 hold = True
         return hold
 
+    def _duty_exempt(self, uncached: int) -> bool:
+        """Whether a prefill with `uncached` tokens left passes an active
+        hold, reserving them against the window's exempt allowance."""
+        if (
+            uncached > self.prefill_hold_exempt_tokens
+            or self._duty_exempt_used + uncached > self.prefill_hold_exempt_tokens
+        ):
+            return False
+        self._duty_exempt_used += uncached
+        return True
+
     def _read_prefill_duty_file(self) -> None:
         now = time.monotonic()
         if now - self._duty_file_read < 1.0:
@@ -627,11 +641,26 @@ class Scheduler(SchedulerInterface):
         scheduled_spec_decode_tokens: dict[str, list[int]],
     ) -> None:
         """Start a new window when this step schedules prefill tokens (more
-        than a decode step's 1 + drafts for some request)."""
-        prefill = any(
-            n > 1 + len(scheduled_spec_decode_tokens.get(req_id, ()))
-            for req_id, n in num_scheduled_tokens.items()
-        )
+        than a decode step's 1 + drafts for some request) beyond exempt tails.
+
+        A step whose only prefills are tails of at most
+        VLLM_PREFILL_HOLD_EXEMPT_TOKENS uncached tokens counts as a held step:
+        if it restarted the window, cached turns arriving more often than
+        VLLM_PREFILL_DECODE_MAX_STEPS steps would hold larger prefills without
+        bound.
+        """
+        prefill = False
+        for req_id, n in num_scheduled_tokens.items():
+            if n <= 1 + len(scheduled_spec_decode_tokens.get(req_id, ())):
+                continue
+            request = self.requests[req_id]
+            # num_computed_tokens is still this step's start here.
+            if (
+                request.num_tokens - request.num_computed_tokens
+                > self.prefill_hold_exempt_tokens
+            ):
+                prefill = True
+                break
         if not prefill:
             # Empty steps count too: a decode that cannot be scheduled must
             # not hold prefills forever.
@@ -640,6 +669,7 @@ class Scheduler(SchedulerInterface):
         now = time.monotonic()
         self._duty_since = now
         self._duty_steps = 0
+        self._duty_exempt_used = 0
         self._duty_base = {
             r.request_id: (now, r.num_output_tokens)
             for r in self.running
@@ -1018,8 +1048,9 @@ class Scheduler(SchedulerInterface):
                 and request.is_prefill_chunk
                 and (
                     dp_defer_prefills
-                    or request.num_tokens - request.num_computed_tokens
-                    > self.prefill_hold_exempt_tokens
+                    or not self._duty_exempt(
+                        request.num_tokens - request.num_computed_tokens
+                    )
                 )
             ):
                 # DP prefill balancing: defer this in-progress prefill chunk to a
@@ -1624,8 +1655,9 @@ class Scheduler(SchedulerInterface):
                 elif (
                     duty_hold
                     and effective_computed_tokens < request.num_tokens - 1
-                    and request.num_tokens - effective_computed_tokens
-                    > self.prefill_hold_exempt_tokens
+                    and not self._duty_exempt(
+                        request.num_tokens - effective_computed_tokens
+                    )
                 ):
                     if not self.skip_unfit_waiting:
                         break
