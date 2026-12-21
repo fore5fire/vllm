@@ -102,13 +102,11 @@ from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
 
-# Bounds of a decoding request's balance against the prefill hold's target,
-# in seconds of the target rate. The debt bound is long enough to average
-# draft acceptance over several prefill chunks. The credit bound is shorter: a
-# request's lucky steps carry over, but its fast decode before a prefill
-# arrives buys at most one chunk-carrying step past the hold.
-PREFILL_DUTY_CREDIT_SECONDS = 0.2
-PREFILL_DUTY_DEBT_SECONDS = 0.5
+# Bound on a decoding request's balance against the prefill hold's target, in
+# seconds of the target rate, either way: long enough to carry draft
+# acceptance noise and pipeline lag over several prefill chunks, short enough
+# that a fast decode stretch before a prefill buys it at most that long unheld.
+PREFILL_DUTY_BALANCE_SECONDS = 0.5
 
 
 class Scheduler(SchedulerInterface):
@@ -600,7 +598,7 @@ class Scheduler(SchedulerInterface):
         noisy, tokens still in flight land in the next window, and waiting
         until the least lucky request reaches the target gives the typical
         one far more. Carried over, that noise and lag cancel out. The balance
-        is clipped (PREFILL_DUTY_CREDIT_SECONDS, PREFILL_DUTY_DEBT_SECONDS): a
+        is clipped to PREFILL_DUTY_BALANCE_SECONDS of the target either way: a
         request does not bank its fast decode from before a prefill arrives,
         nor an unbounded debt from windows the MAX_STEPS bound cut short.
 
@@ -611,8 +609,7 @@ class Scheduler(SchedulerInterface):
             self._duty_credit.clear()
             return False
         now = time.monotonic()
-        credit_cap = tps * PREFILL_DUTY_CREDIT_SECONDS
-        debt_cap = tps * PREFILL_DUTY_DEBT_SECONDS
+        cap = tps * PREFILL_DUTY_BALANCE_SECONDS
         credit: dict[str, tuple[float, int, float]] = {}
         hold = False
         for request in self.running:
@@ -629,7 +626,7 @@ class Scheduler(SchedulerInterface):
             else:
                 since, tokens_then, balance = last
                 balance += tokens - tokens_then - tps * (now - since)
-                balance = min(credit_cap, max(-debt_cap, balance))
+                balance = min(cap, max(-cap, balance))
             credit[req_id] = (now, tokens, balance)
             hold |= balance < 0
         self._duty_credit = credit

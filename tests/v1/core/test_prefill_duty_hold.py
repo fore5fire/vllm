@@ -104,7 +104,7 @@ def test_exempt_tokens_are_capped_per_window():
 
 def test_decode_rate_lands_near_the_target(monkeypatch):
     """Decodes accepting a varying number of drafts per step get about the
-    target rate during a long prefill: the slowest not below it, the typical
+    target rate during a long prefill: the slowest about at it, the typical
     one not far above it."""
     import random
     import statistics
@@ -177,5 +177,8 @@ def test_decode_rate_lands_near_the_target(monkeypatch):
         (scheduler.requests[r].num_output_tokens - tokens0[r]) / elapsed
         for r in decoders
     ]
-    assert min(rates) >= target, rates
-    assert statistics.median(rates) <= 1.2 * target, rates
+    # The balance carried in from before the prefill (at most
+    # PREFILL_DUTY_BALANCE_SECONDS) is spent during it: a few percent of a
+    # prefill this short. The per-window rule gave every request 42-45 here.
+    assert min(rates) >= 0.9 * target, rates
+    assert statistics.median(rates) <= 1.15 * target, rates
