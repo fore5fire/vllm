@@ -40,6 +40,18 @@ if TYPE_CHECKING:
     )
 
 
+def _cpu_experts_method(layer, prefix: str):
+    """The host-CPU method of a decoder layer (`nvidia/cpu_experts.py`), or None.
+    The DSpark drafter has fewer experts and keeps its own."""
+    if not current_platform.is_cuda():
+        return None
+    from .nvidia.cpu_experts import CpuExpertsMethod, enabled
+
+    if not enabled() or layer.moe_config.num_experts != 384:
+        return None
+    return CpuExpertsMethod(layer.moe_config)
+
+
 def _mxfp8_linear_method_cls() -> type[ModelOptLinearMethod]:
     """The method of the MXFP8 linear layers; NVIDIA GPUs choose it in
     `nvidia/quantization.py`."""
@@ -271,6 +283,8 @@ class DeepseekV4FP8Config(Fp8Config):
                 CkptCtx(scale_block_size=(rows, cols)),
             )
         if isinstance(layer, RoutedExperts):
+            if (method := _cpu_experts_method(layer, prefix)) is not None:
+                return method
             if is_layer_skipped(
                 prefix=prefix,
                 ignored_layers=self.ignored_layers,
@@ -350,6 +364,8 @@ class DeepseekV41Exl3Config(DeepseekV4FP8Config):
 
     def get_quant_method(self, layer, prefix):
         if isinstance(layer, RoutedExperts):
+            if (method := _cpu_experts_method(layer, prefix)) is not None:
+                return method
             if not current_platform.is_cuda():
                 raise NotImplementedError("EXL3 routed experts need CUDA")
             from .nvidia.exl3 import Exl3MoEMethod, exl3_expert_codebook

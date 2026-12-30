@@ -101,6 +101,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
+from .cpu_experts import is_cpu_expert_weight
 from ..common.engram import (
     Engram,
     EngramBatch,
@@ -1674,6 +1675,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 and int(name.split(".", 2)[1]) >= self.config.num_hidden_layers
             ):
                 # A checkpoint's layers past a num_hidden_layers override.
+                continue
+            if is_cpu_expert_weight(name):
+                # Read from the checkpoint files by TP rank 0 (cpu_experts.py).
                 continue
             if ".shared_experts." in name:
                 if is_pp_missing_parameter(name, self):

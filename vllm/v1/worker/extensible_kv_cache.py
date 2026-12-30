@@ -752,6 +752,16 @@ def measure_kv_cache_blocks(
         - KV_CACHE_NON_TORCH_RESERVE_BYTES
     )
     torch_memory_limit = torch.accelerator.memory_reserved(device) + max(left_free, 0)
+    # With another server on the GPU, what stays free is not this one's to cache in:
+    # VLLM_SHARED_GPU_TORCH_SLACK_GB caps growth at the transient memory measured
+    # above plus this many GiB.
+    if (slack := os.environ.get("VLLM_SHARED_GPU_TORCH_SLACK_GB")) is not None:
+        torch_memory_limit = min(
+            torch_memory_limit,
+            torch.accelerator.memory_reserved(device)
+            + max(transient_peak, kv_cache.torch_reserve_growth_bytes)
+            + int(float(slack) * (1 << 30)),
+        )
     kv_cache.set_torch_memory_limit(torch_memory_limit)
     logger.info(
         "Memory after warmup: %s GiB free, %s GiB committed to the KV cache, "
